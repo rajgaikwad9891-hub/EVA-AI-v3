@@ -4,11 +4,13 @@ import android.content.Context
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import com.eva.ai.net.GeminiModelRegistry
+import com.eva.ai.net.QuotaTierProfile
 import kotlinx.coroutines.flow.map
 
 private val Context.evaDataStore by preferencesDataStore("eva_settings")
 
-const val DEFAULT_MODEL = "gemini-4-hydrogen"
+const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
 const val DEFAULT_LOCAL_ENDPOINT = "http://127.0.0.1:11434"
 const val DEFAULT_LOCAL_MODEL = "llama3.2"
 
@@ -56,7 +58,7 @@ class SettingsStore(private val ctx: Context) {
     val flow: Flow<Settings> = ctx.evaDataStore.data.map { p ->
         val d = Settings()
         Settings(
-            model = p[K.MODEL] ?: d.model,
+            model = GeminiModelRegistry.sanitizeModelForTier(p[K.MODEL] ?: d.model, QuotaTierProfile.FREE_TIER),
             userName = p[K.NAME] ?: d.userName,
             onboarded = p[K.ONBOARDED] ?: d.onboarded,
             langHint = p[K.LANG] ?: d.langHint,

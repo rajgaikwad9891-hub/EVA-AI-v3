@@ -411,7 +411,7 @@ fun AboutScreen(onBack: () -> Unit) {
             Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 GlowMicOrb(Modifier.fillMaxWidth(0.5f).aspectRatio(1f))
                 Text("EVA AI Personal Assistant", style = MaterialTheme.typography.headlineMedium, color = Color.White)
-                Text("Version 3.8.0", color = EvaColors.TextDim)
+                Text("Version 3.8.1", color = EvaColors.TextDim)
                 Text(
                     "Powered by Google Gemini (with multi-model auto-retry & optional Groq backup), local Long-Term Personal Memory, Scheduled Morning Briefing, PDF/Document Reader, optional Local LLM, and offline Vosk + Hardware AEC wake-word engine. Weather: Open-Meteo. Currency: Frankfurter (ECB). News: Google News RSS.\n\n" +
                         "Privacy: chats, memories, notes and reminders stay on this phone. Wake-word audio runs 100% on-device when Vosk is installed.",
