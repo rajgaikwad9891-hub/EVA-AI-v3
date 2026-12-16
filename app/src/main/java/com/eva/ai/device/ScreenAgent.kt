@@ -81,7 +81,7 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
                     val r = device.execute(EvaAction("open_app", JSONObject().put("type", "open_app").put("name", appName)))
                     trace.add("Step $step: open_app($appName) -> ${if (r.ok) "ok" else "failed: ${r.text}"}")
                     if (!r.ok) return ActionResult(r.text, ok = false)
-                    delay(1_600)
+                    delay(550)
                 }
                 "tap_number" -> {
                     val num = cmd.optInt("number", -1)
@@ -91,30 +91,41 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
                         // Hand off to the user on the Risky Action Confirmation Card.
                         return ActionResult(r.message, ok = true)
                     }
-                    if (!r.ok) delay(400) else delay(1_000)
+                    if (!r.ok) delay(300) else delay(550)
                 }
                 "type" -> {
                     val txt = cmd.optString("text")
                     val r = svc.typeText(txt)
                     trace.add("Step $step: type -> ${r.message}")
-                    delay(700)
+                    delay(400)
                 }
                 "scroll" -> {
                     val down = !cmd.optString("direction", "down").equals("up", ignoreCase = true)
                     val r = svc.scroll(down)
                     trace.add("Step $step: scroll(${if (down) "down" else "up"}) -> ${r.message}")
-                    delay(800)
+                    delay(450)
                 }
                 "swipe" -> {
-                    val left = !cmd.optString("direction", "left").equals("right", ignoreCase = true)
-                    val r = svc.swipe(left)
-                    trace.add("Step $step: swipe(${if (left) "left" else "right"}) -> ${r.message}")
-                    delay(800)
+                    val dir = cmd.optString("direction", "left").lowercase().trim()
+                    val r = svc.swipe(dir)
+                    trace.add("Step $step: swipe($dir) -> ${r.message}")
+                    delay(450)
+                }
+                "long_press_number" -> {
+                    val num = cmd.optInt("number", -1)
+                    val r = svc.longPressNumber(num)
+                    trace.add("Step $step: long_press_number($num) -> ${r.message}")
+                    delay(500)
+                }
+                "notifications" -> {
+                    val r = svc.openNotificationsShade()
+                    trace.add("Step $step: notifications -> ${r.message}")
+                    delay(500)
                 }
                 "back" -> {
                     val r = svc.back()
                     trace.add("Step $step: back -> ${r.message}")
-                    delay(800)
+                    delay(450)
                 }
                 "home" -> {
                     val r = svc.home()
@@ -123,7 +134,7 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
                 }
                 "wait" -> {
                     trace.add("Step $step: wait")
-                    delay(1_200)
+                    delay(700)
                 }
                 else -> {
                     return ActionResult("Screen agent stopped on an unsupported step \"$op\".", ok = false)
@@ -206,7 +217,8 @@ Reply with ONLY ONE valid JSON object (no markdown, no explanation, no extra tex
 - {"op":"tap_number","number":5}
 - {"op":"type","text":"search query"}
 - {"op":"scroll","direction":"down"} or {"op":"scroll","direction":"up"}
-- {"op":"swipe","direction":"left"} or {"op":"swipe","direction":"right"}
+- {"op":"swipe","direction":"left|right|up|down"} (left=right-to-left, right=left-to-right, up=bottom-to-top, down=top-to-bottom)
+- {"op":"long_press_number","number":5} or {"op":"notifications"}
 - {"op":"back"} or {"op":"home"} or {"op":"wait"}
 - {"op":"done","summary":"Short confirmation in the exact same language as USER GOAL"}
 - {"op":"fail","reason":"Short honest reason in the exact same language as USER GOAL"}

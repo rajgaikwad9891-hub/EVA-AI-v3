@@ -61,7 +61,7 @@ class SettingsStore(private val ctx: Context) {
         )
     }
 
-    suspend fun setModel(v: String) = ctx.evaDataStore.edit { it[K.MODEL] = v.trim() }
+    suspend fun setModel(v: String) = ctx.evaDataStore.edit { it[K.MODEL] = v.trim().lowercase() }
     suspend fun setProfile(name: String) = ctx.evaDataStore.edit { it[K.NAME] = name.trim(); it[K.ONBOARDED] = true }
     suspend fun setLangHint(v: String) = ctx.evaDataStore.edit { it[K.LANG] = v }
     suspend fun setGrounding(v: Boolean) = ctx.evaDataStore.edit { it[K.GROUND] = v }

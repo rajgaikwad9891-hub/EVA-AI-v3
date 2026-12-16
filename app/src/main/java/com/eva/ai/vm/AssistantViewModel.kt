@@ -276,10 +276,19 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         var shown = display(full)
         if (grounded) shown += "\n\n🌐 Used live Google Search results."
         val action = EvaAction.parse(full)
-        reply(sid, shown, lang, spoken)
-        if (action != null) {
-            if (action.needsConfirmation) _ui.update { it.copy(pending = PendingAction(action, action.describe())) }
-            else runAction(sid, action, spoken)
+        if (action != null && !action.needsConfirmation && (action.type in LAUNCH_TYPES || action.type.startsWith("ui_"))) {
+            // Run browser/app launches and on-screen taps immediately with zero TTS delay.
+            addMessage(sid, "model", shown)
+            _ui.update { it.copy(busy = false, lastReply = shown) }
+            runAction(sid, action, spoken)
+            finishTurn(spoken)
+        } else if (action != null && action.needsConfirmation) {
+            _ui.update { it.copy(pending = PendingAction(action, action.describe())) }
+            val ask = if (shown.isNotBlank()) "$shown Say allow or cancel." else "${action.describe()}. Say allow or cancel."
+            reply(sid, ask, lang, spoken)
+        } else {
+            reply(sid, shown, lang, spoken)
+            if (action != null) runAction(sid, action, spoken)
         }
     }
 
@@ -338,7 +347,8 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     private fun finishTurn(spoken: Boolean = false) {
         _ui.update { it.copy(voice = VoiceState.Idle, busy = false) }
         val keepListening = conversation || ((carMode || handsFree) && spoken)
-        if (keepListening && _ui.value.pending == null) startListening()
+        // Also reopen mic when a voice confirmation dialog is pending so user can say "allow" / "haan" / "cancel" hands-free.
+        if (keepListening) startListening()
     }
 
     // ---------- actions ----------
@@ -498,7 +508,7 @@ DEVICE ACTIONS: When the user wants something done on the phone, answer briefly 
 {"type":"ui_scroll","direction":"up|down"}  {"type":"ui_back"}  {"type":"ui_home"}  {"type":"ui_recents"}  {"type":"ui_tap","text":"button label"}  {"type":"ui_read"}
 {"type":"ui_numbers_show"}  {"type":"ui_numbers_hide"}  {"type":"ui_tap_number","number":3}
 {"type":"ui_agent","goal":"multi-step task to perform on screen"}
-{"type":"ui_swipe","direction":"left|right"}  {"type":"ui_type","text":"exact words to type"}  {"type":"silence_call"}
+{"type":"ui_swipe","direction":"left|right|up|down"}  {"type":"ui_long_press_number","number":5}  {"type":"ui_notifications"}  {"type":"ui_quick_settings"}  {"type":"ui_type","text":"exact words to type"}  {"type":"silence_call"}
 {"type":"whatsapp_send","contact":"name or +91 number","message":"text"}
 For answer_call/reject_call act only when the user clearly asks to pick up / reject an incoming call. ui_* and whatsapp_send need EVA's accessibility access and are paused automatically on payment/UPI/bank screens; never use them to make payments or enter PINs/passwords.
 ui_numbers_show puts numbered badges on clickable items on screen; ui_tap_number taps one by number (risky buttons ask for confirmation first); ui_numbers_hide clears the badges.
@@ -508,7 +518,9 @@ For weather, currency and news ALWAYS use the action (never invent live data). O
 
 HONESTY: You cannot see real-time information unless it comes from an action or search result; say so when unsure. Do not claim to have performed device actions.
 """.trimIndent()
+        val a11yActive = com.eva.ai.service.EvaAccessibilityService.instance != null
         val extra = buildString {
+            if (a11yActive) append("\n\nSCREEN CONTROL STATUS: ACTIVE & ENABLED. You HAVE full Accessibility permission to click, tap, scroll, type, read the screen, and navigate apps via ui_tap, ui_numbers_show, ui_tap_number, ui_type, whatsapp_send, and ui_agent. NEVER say you do not have access to click on screen! Whenever the user asks to click/tap an option, find someone in an app, search inside an app, or do any on-screen task, ALWAYS emit the matching [[ACTION:{...}]] (prefer ui_tap for a visible button or ui_agent for multi-step app navigation).")
             if (local) append("\n\nREMINDER (most important): the very first line of your reply MUST be exactly [[LANG:xx-XX]] for the language the user wrote in, and the whole reply MUST be strictly in that same language and script. Never switch language. Do not print <think> tags or your reasoning.")
             if (carMode) append("\n\nCAR MODE IS ON: the user is driving. Reply in at most two short sentences (about 25 words), no lists, no markdown, no links, and never ask them to look at or touch the screen. Keep the exact-same-language rule and the [[LANG:xx-XX]] first line.")
         }

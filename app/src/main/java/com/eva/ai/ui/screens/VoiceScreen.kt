@@ -143,7 +143,7 @@ fun VoiceScreen(
                 modifier = Modifier.padding(horizontal = 12.dp)
             )
 
-            val msg = if (permissionDenied) "Microphone permission is off. Enable it in system settings to talk to EVA." else ui.notice
+            val msg = if (permissionDenied) "Microphone permission is off. Enable it in system settings to talk to EVA." else ui.notice?.takeIf { it != subtitle }
             if (msg != null) {
                 Text(
                     msg,

@@ -23,9 +23,13 @@ object LocalCommands {
 
     // --- dictation, swipe, silence a ringing call ---
     private val typeCmd = Regex("^(?:please\\s+)?(?:type|reply\\s+karo|reply(?!\\s+karo\\b))\\s+(.+)$", setOf(I, RegexOption.DOT_MATCHES_ALL))
-    private val swipeEn = Regex("^(?:please\\s+)?swipe\\s+(?:to\\s+(?:the\\s+)?)?(left|right)(?:\\s+please)?$")
-    private val swipeHinglish = Regex("^(?:(baaye|baye|bayen|daaye|daye|dayen)\\s+swipe|swipe\\s+(baaye|baye|bayen|daaye|daye|dayen))(?:\\s+kar(?:o|\\s+do)?)?$")
-    private val swipeHi = Regex("^(बाएं|बाएँ|बायें|दाएं|दाएँ|दायें)\\s+स्वाइप(?:\\s+(?:करो|कीजिए|करें|कर\\s+दो))?$")
+    private val swipeEn = Regex("^(?:please\\s+)?swipe\\s+(?:to\\s+(?:the\\s+)?)?(left|right|up|down)(?:\\s+please)?$")
+    private val swipeHumanEn = Regex("^(?:please\\s+)?(?:swipe\\s+)?(right\\s+to\\s+left|left\\s+to\\s+right|up\\s+to\\s+down|down\\s+to\\s+up|bottom\\s+to\\s+top|top\\s+to\\s+bottom)(?:\\s+kar(?:o|\\s+do))?$")
+    private val swipeHinglish = Regex("^(?:(baaye|baye|bayen|daaye|daye|dayen|left|right|upar|ooper|neeche|niche)\\s+swipe|swipe\\s+(baaye|baye|bayen|daaye|daye|dayen|left|right|upar|ooper|neeche|niche)|(?:daaye|daye|right)\\s+se\\s+(baaye|baye|left)|(?:baaye|baye|left)\\s+se\\s+(daaye|daye|right)|(?:upar|ooper)\\s+se\\s+(neeche|niche)|(?:neeche|niche)\\s+se\\s+(upar|ooper))(?:\\s+(?:swipe\\s+)?kar(?:o|\\s+do))?$")
+    private val swipeHi = Regex("^(बाएं|बाएँ|बायें|दाएं|दाएँ|दायें|ऊपर|उपर|नीचे)\\s+स्वाइप(?:\\s+(?:करो|कीजिए|करें|कर\\s+दो))?$")
+    private val longPressNumCmd = Regex("^(?:long\\s*press|hold)\\s+(?:number\\s+)?(\\d{1,2})$|^(\\d{1,2})\\s+(?:ko\\s+)?(?:daba\\s*ke|dabake|hold)\\s+rakho$", I)
+    private val notifShadeCmd = Regex("^(?:open|show|pull\\s+down)\\s+(?:the\\s+)?notification(?:s)?(?:\\s+(?:panel|shade|bar))?$|^notification(?:s)?\\s+(?:panel\\s+)?kholo$", I)
+    private val quickSettingsCmd = Regex("^(?:open|show)\\s+quick\\s+settings$|^quick\\s+settings\\s+kholo$", I)
     private val silenceCmd = Regex(
         "^(?:please\\s+)?(?:(?:silent|silence|mute)\\s+(?:the\\s+|this\\s+|my\\s+)?(?:call|phone|ringer)|" +
             "(?:call|phone)\\s+(?:ko\\s+)?(?:silent|mute)(?:\\s+(?:karo|kar\\s+do))?)(?:\\s+please)?$|" +
@@ -120,9 +124,10 @@ object LocalCommands {
     /** true = confirm, false = cancel, null = neither. Only checked when a confirmation is pending. */
     fun voiceConfirmation(raw: String): Boolean? {
         val clean = raw.trim().lowercase().trimEnd('।', '.', '!', '?', ' ')
+        val extraYes = Regex("^(?:allow|ok|okay|send|send it|bhej do|bhej|kar do|kardo|theek hai|thik hai|chalo|अलाउ|भेज दो|कर दो|ठीक है)$", I)
         return when {
             confirmNoCmd.matches(clean) -> false
-            confirmYesCmd.matches(clean) -> true
+            confirmYesCmd.matches(clean) || extraYes.matches(clean) -> true
             else -> null
         }
     }
@@ -159,8 +164,10 @@ object LocalCommands {
     private val ytOpen = Regex("^(?:open\\s+youtube(?:\\s+app)?|youtube(?:\\s+(?:kholo|open))?)$", I)
     private val ytSuffix = Regex("^(?:search|find|play)\\s+(.+?)\\s+on\\s+youtube$", I)
     private val ytPrefix = Regex("^(?:search\\s+(?:on\\s+)?youtube\\s+(?:for\\s+)?|youtube\\s+search\\s+(?:for\\s+)?|open\\s+youtube\\s+(?:and\\s+)?(?:search\\s+(?:for\\s+)?)?|youtube\\s+)(.+)$", I)
-    private val googleSearch = Regex("^(?:search\\s+(?:on\\s+)?google\\s+(?:for\\s+)?|google\\s+search\\s+(?:for\\s+)?|search\\s+for\\s+|search\\s+|google\\s+)(.+)$", I)
-    private val trailingGoogle = Regex("\\s+on\\s+google$", I)
+    private val googleSearch = Regex("^(?:search\\s+(?:on\\s+)?google\\s+(?:for\\s+)?|google\\s+search\\s+(?:for\\s+)?|google\\s+(?:par|pe|mein|me)\\s+|chrome\\s+(?:par|pe|mein|me)\\s+|web\\s+(?:search|browse)\\s+|browse\\s+|search\\s+for\\s+|search\\s+|google\\s+)(.+)$", I)
+    private val googleSearchHi = Regex("^(.+?)\\s+(?:google\\s+(?:par|pe|mein|me)\\s+)?(?:search|browse)\\s+(?:karo|kar|karna|kar\\s+do|kardo)$", I)
+    private val openBrowserCmd = Regex("^(?:open\\s+(?:browser|chrome|web\\s*browser)|(?:web\\s*)?brows(?:ing|er)\\s+(?:kholo|open|karo|start|chalu\\s*karo)|chrome\\s+kholo)$", I)
+    private val trailingGoogle = Regex("\\s+(?:on\\s+google|google\\s+(?:par|pe|mein|me)|search\\s+karo|karo)$", I)
     private val openWebsite = Regex("^(?:open|go\\s+to|visit)\\s+(?:the\\s+)?(?:website|web\\s*site|site|url|link)\\s+(.+)$", I)
     private val openDomain = Regex("^(?:open|go\\s+to|visit)\\s+((?:https?://)?[a-z0-9-]+(?:\\.[a-z0-9-]+)+(?:/\\S*)?)$", I)
 
@@ -308,13 +315,49 @@ object LocalCommands {
         hiScroll.find(hi)?.let { return act("ui_scroll", "direction" to if (it.groupValues[1] == "नीचे") "down" else "up") }
         if (hiBack.matches(hi)) return act("ui_back")
         if (hiHome.matches(hi)) return act("ui_home")
-        // Swipe left / right (English, Hinglish, Hindi).
-        swipeEn.find(hi)?.let { return act("ui_swipe", "direction" to it.groupValues[1]) }
-        swipeHinglish.find(hi)?.let {
-            val word = it.groupValues[1].ifEmpty { it.groupValues[2] }
-            return act("ui_swipe", "direction" to if (word.startsWith("b")) "left" else "right")
+        // Human 4-way swipe (left, right, up, down) + long press + notification shade.
+        longPressNumCmd.find(hi)?.let {
+            val n = (it.groupValues[1].ifEmpty { it.groupValues[2] }).toIntOrNull()
+            if (n != null && n in 1..40) return act("ui_long_press_number", "number" to n)
         }
-        swipeHi.find(hi)?.let { return act("ui_swipe", "direction" to if (it.groupValues[1].startsWith("बा")) "left" else "right") }
+        if (notifShadeCmd.matches(hi)) return act("ui_notifications")
+        if (quickSettingsCmd.matches(hi)) return act("ui_quick_settings")
+        swipeEn.find(hi)?.let { return act("ui_swipe", "direction" to it.groupValues[1]) }
+        swipeHumanEn.find(hi)?.let {
+            val p = it.groupValues[1]
+            val dir = when {
+                p.startsWith("right") -> "left"
+                p.startsWith("left") -> "right"
+                p.startsWith("up") || p.startsWith("top") -> "down"
+                else -> "up"
+            }
+            return act("ui_swipe", "direction" to dir)
+        }
+        swipeHinglish.find(hi)?.let {
+            val dir = when {
+                it.groupValues[3].isNotEmpty() -> "left"   // right se left
+                it.groupValues[4].isNotEmpty() -> "right"  // left se right
+                it.groupValues[5].isNotEmpty() -> "down"   // upar se neeche
+                it.groupValues[6].isNotEmpty() -> "up"     // neeche se upar
+                else -> when (val w = it.groupValues[1].ifEmpty { it.groupValues[2] }) {
+                    "baaye", "baye", "bayen", "left" -> "left"
+                    "daaye", "daye", "dayen", "right" -> "right"
+                    "upar", "ooper" -> "up"
+                    else -> "down"
+                }
+            }
+            return act("ui_swipe", "direction" to dir)
+        }
+        swipeHi.find(hi)?.let {
+            val w = it.groupValues[1]
+            val dir = when {
+                w.startsWith("बा") -> "left"
+                w.startsWith("दा") -> "right"
+                w.startsWith("नी") -> "down"
+                else -> "up"
+            }
+            return act("ui_swipe", "direction" to dir)
+        }
         // WhatsApp helper.
         (waTo.find(r) ?: waOn.find(r) ?: waShort.find(r))?.let {
             return act("whatsapp_send", "contact" to it.groupValues[1].trim(), "message" to it.groupValues[2].trim())
@@ -328,7 +371,12 @@ object LocalCommands {
             return act("open_url", "url" to site.let { if (it.contains('.') || it.contains("://")) it else "$it.com" })
         }
         openDomain.find(r)?.let { return act("open_url", "url" to it.groupValues[1]) }
+        if (openBrowserCmd.matches(r)) return act("open_app", "name" to "Chrome")
         googleSearch.find(r)?.let { m ->
+            val q = m.groupValues[1].replace(trailingGoogle, "").trim()
+            if (q.isNotEmpty()) return act("web_search", "query" to q, "engine" to "google")
+        }
+        googleSearchHi.find(r)?.let { m ->
             val q = m.groupValues[1].replace(trailingGoogle, "").trim()
             if (q.isNotEmpty()) return act("web_search", "query" to q, "engine" to "google")
         }
@@ -394,17 +442,19 @@ object LocalCommands {
     private val fastLocalTypes = setOf(
         "ui_numbers_show", "ui_numbers_hide", "ui_tap_number",
         "ui_scroll", "ui_swipe", "ui_back", "ui_home", "ui_recents", "ui_read", "ui_tap",
+        "ui_long_press_number", "ui_notifications", "ui_quick_settings",
+        "open_app", "web_search", "open_url", "youtube",
         "answer_call", "reject_call", "silence_call"
     )
 
     /**
-     * Returns an instant on-device action chain when [raw] is a short, unambiguous hands-free phone command
-     * (such as "show numbers", "tap 5", "scroll down", "go back"), so EVA executes it immediately without
-     * spending cloud API latency.
+     * Returns an instant on-device action chain when [raw] is a short, unambiguous hands-free phone/web command
+     * (such as "show numbers", "tap 5", "open WhatsApp", "google par ... search karo"), so EVA executes it
+     * immediately at 0 ms without spending cloud API latency.
      */
     fun parseFastPhoneControl(raw: String): List<EvaAction>? {
         val r = raw.trim()
-        if (r.isEmpty() || r.split(Regex("\\s+")).size > 7) return null
+        if (r.isEmpty() || r.split(Regex("\\s+")).size > 12) return null
         val chain = parseAll(r) ?: return null
         return if (chain.all { it.type in fastLocalTypes }) chain else null
     }

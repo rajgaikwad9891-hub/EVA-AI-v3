@@ -417,35 +417,55 @@ class EvaAccessibilityService : AccessibilityService() {
 
     // ------------------------------------------------------------------ screen interaction (paused on sensitive screens)
 
-    fun scroll(down: Boolean): A11yResult {
-        blockedNow()?.let { return it }
+    /**
+     * Human-like vertical scroll: tries native scrollable container first, then falls back to a
+     * real finger swipe (works in Reels, Shorts, WebViews, home screen, and custom views).
+     */
+    suspend fun scroll(down: Boolean): A11yResult = withContext(Dispatchers.Main) {
+        blockedNow()?.let { return@withContext it }
         clearOverlaysInternal()
-        val root = rootInActiveWindow ?: return A11yResult(false, "I can't see the current screen.")
-        val target = findScrollable(root) ?: return A11yResult(false, "Nothing scrollable on this screen.")
-        val actions = target.actionList
-        val vertical = AccessibilityAction.ACTION_SCROLL_DOWN in actions || AccessibilityAction.ACTION_SCROLL_UP in actions
-        val id = when {
-            vertical && down -> AccessibilityAction.ACTION_SCROLL_DOWN.id
-            vertical -> AccessibilityAction.ACTION_SCROLL_UP.id
-            down -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-            else -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        val root = rootInActiveWindow ?: return@withContext A11yResult(false, "I can't see the current screen.")
+        val target = findScrollable(root)
+        if (target != null) {
+            val actions = target.actionList
+            val vertical = AccessibilityAction.ACTION_SCROLL_DOWN in actions || AccessibilityAction.ACTION_SCROLL_UP in actions
+            val id = when {
+                vertical && down -> AccessibilityAction.ACTION_SCROLL_DOWN.id
+                vertical -> AccessibilityAction.ACTION_SCROLL_UP.id
+                down -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                else -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            }
+            if (target.performAction(id)) return@withContext A11yResult(true, if (down) "Scrolled down." else "Scrolled up.")
         }
-        return if (target.performAction(id)) A11yResult(true, if (down) "Scrolled down." else "Scrolled up.")
-        else A11yResult(false, "Can't scroll further ${if (down) "down" else "up"}.")
+        // Fallback to natural human finger swipe (scroll down = finger moves up; scroll up = finger moves down).
+        swipe(if (down) "up" else "down")
     }
 
-    /** One horizontal finger swipe across the middle of the screen. [left] = the finger moves right-to-left. */
-    suspend fun swipe(left: Boolean): A11yResult = withContext(Dispatchers.Main) {
-        // A gesture is blind, so never send one unless the screen could be checked first.
+    suspend fun swipe(left: Boolean): A11yResult = swipe(if (left) "left" else "right")
+
+    /**
+     * Human-like 4-way finger swipe across the screen:
+     *  - "left":  finger moves right-to-left (next page / carousel)
+     *  - "right": finger moves left-to-right (previous page)
+     *  - "up":    finger moves bottom-to-top (scroll down / next Reel or Short)
+     *  - "down":  finger moves top-to-bottom (scroll up / pull to refresh)
+     */
+    suspend fun swipe(direction: String): A11yResult = withContext(Dispatchers.Main) {
         if (rootInActiveWindow == null) return@withContext A11yResult(false, "I can't see the current screen.")
         blockedNow()?.let { return@withContext it }
         clearOverlaysInternal()
         val metrics = resources.displayMetrics
-        val y = metrics.heightPixels * 0.5f
-        // Staying within 25%..75% avoids the system back-gesture edges and the floating orb.
-        val fromX = metrics.widthPixels * (if (left) 0.75f else 0.25f)
-        val toX = metrics.widthPixels * (if (left) 0.25f else 0.75f)
-        val path = Path().apply { moveTo(fromX, y); lineTo(toX, y) }
+        val w = metrics.widthPixels.toFloat()
+        val h = metrics.heightPixels.toFloat()
+        val dir = direction.lowercase().trim()
+        val (fromX, fromY, toX, toY) = when (dir) {
+            "left" -> listOf(w * 0.82f, h * 0.50f, w * 0.18f, h * 0.50f)
+            "right" -> listOf(w * 0.18f, h * 0.50f, w * 0.82f, h * 0.50f)
+            "up" -> listOf(w * 0.50f, h * 0.76f, w * 0.50f, h * 0.24f)
+            "down" -> listOf(w * 0.50f, h * 0.24f, w * 0.50f, h * 0.76f)
+            else -> return@withContext A11yResult(false, "Swipe which direction: left, right, up, or down?")
+        }
+        val path = Path().apply { moveTo(fromX, fromY); lineTo(toX, toY) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, SWIPE_MS))
             .build()
@@ -455,8 +475,39 @@ class EvaAccessibilityService : AccessibilityService() {
             override fun onCancelled(g: GestureDescription?) { finished.complete(false) }
         }, null)
         if (accepted && withTimeoutOrNull(2_000L) { finished.await() } == true)
-            A11yResult(true, if (left) "Swiped left." else "Swiped right.")
+            A11yResult(true, "Swiped $dir.")
         else A11yResult(false, "Android didn't run the swipe. Try turning EVA's accessibility access off and on again.")
+    }
+
+    /** Human touch-and-hold (650 ms) on a numbered badge element. */
+    suspend fun longPressNumber(number: Int): A11yResult = withContext(Dispatchers.Main) {
+        blockedNow()?.let { clearOverlaysInternal(); return@withContext it }
+        val target = numberedTargets.firstOrNull { it.index == number }
+            ?: return@withContext A11yResult(false, "No badge #$number found. Say \"show numbers\" first.")
+        val b = target.bounds
+        clearOverlaysInternal()
+        val path = Path().apply { moveTo(b.centerX().toFloat(), b.centerY().toFloat()) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 650L))
+            .build()
+        val finished = CompletableDeferred<Boolean>()
+        val accepted = dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(g: GestureDescription?) { finished.complete(true) }
+            override fun onCancelled(g: GestureDescription?) { finished.complete(false) }
+        }, null)
+        if (accepted && withTimeoutOrNull(2_000L) { finished.await() } == true)
+            A11yResult(true, "Long pressed #${target.index}.")
+        else A11yResult(false, "Couldn't long press #$number.")
+    }
+
+    fun openNotificationsShade(): A11yResult {
+        val ok = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+        return A11yResult(ok, if (ok) "Opened notifications." else "Could not open notifications.")
+    }
+
+    fun openQuickSettings(): A11yResult {
+        val ok = performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS)
+        return A11yResult(ok, if (ok) "Opened quick settings." else "Could not open quick settings.")
     }
 
     /** Puts [text] into the focused (or only) text box, replacing its contents. Never presses Send. */

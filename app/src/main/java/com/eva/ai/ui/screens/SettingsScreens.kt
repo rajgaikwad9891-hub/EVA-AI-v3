@@ -186,12 +186,14 @@ fun ApiScreen(vm: AssistantViewModel, s: Settings, onBack: () -> Unit) {
                 ks.status?.let { Text(it, color = if (ks.ok == false) Color(0xFFFFB4C8) else EvaColors.TextDim, style = MaterialTheme.typography.bodySmall) }
                 Text("Model", color = Color.White, style = MaterialTheme.typography.titleMedium)
                 OutlinedTextField(model, { model = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), colors = evaFieldColors(), label = { Text("Gemini model name") })
+                var modelSaved by remember { mutableStateOf<String?>(null) }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-4-neon").forEach { m ->
-                        AssistChip({ model = m }, { Text(m, style = MaterialTheme.typography.labelMedium) })
+                    listOf("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-4-hydrogen").forEach { m ->
+                        AssistChip({ model = m; modelSaved = null }, { Text(m, style = MaterialTheme.typography.labelMedium) })
                     }
                 }
-                DarkButton("Save model", { vm.setModel(model) })
+                DarkButton("Save model", { val clean = model.trim().lowercase(); model = clean; vm.setModel(clean); modelSaved = "Saved model: $clean" })
+                modelSaved?.let { Text(it, color = Color(0xFF69F0AE), style = MaterialTheme.typography.bodySmall) }
                 Row2(Icons.Rounded.Public, "Live web grounding", "Lets Gemini use Google Search for current facts (may need a billing-enabled key)") {
                     Switch(s.grounding, { vm.setGrounding(it) })
                 }

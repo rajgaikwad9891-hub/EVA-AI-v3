@@ -134,7 +134,8 @@ class DeviceActions(private val ctx: Context) {
             "reject_call" -> rejectCall()
             "silence_call" -> silenceCall()
             "ui_scroll", "ui_swipe", "ui_type", "ui_back", "ui_home", "ui_recents", "ui_tap", "ui_read",
-            "ui_numbers_show", "ui_numbers_hide", "ui_tap_number" -> accessibility(a)
+            "ui_numbers_show", "ui_numbers_hide", "ui_tap_number", "ui_long_press_number",
+            "ui_notifications", "ui_quick_settings" -> accessibility(a)
             "ui_agent" -> screenAgent.runGoal(g.optString("goal"))
             "whatsapp_send" -> whatsappSend(g.optString("contact"), g.optString("message"))
             "map" -> if (launch(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=${Uri.encode(g.optString("query"))}"))))
@@ -460,17 +461,19 @@ class DeviceActions(private val ctx: Context) {
         // These are meant for the app underneath, but a voice command leaves EVA's own screen on top.
         val forOtherApp = a.type in setOf(
             "ui_scroll", "ui_swipe", "ui_type", "ui_tap", "ui_read",
-            "ui_numbers_show", "ui_tap_number"
+            "ui_numbers_show", "ui_tap_number", "ui_long_press_number"
         )
         if (forOtherApp && !svc.leaveEva())
             return ActionResult("I couldn't get my own screen out of the way. Switch to the other app and try again.", ok = false)
         val r = when (a.type) {
             "ui_scroll" -> svc.scroll(down = !a.args.optString("direction", "down").equals("up", ignoreCase = true))
-            "ui_swipe" -> when (a.args.optString("direction").lowercase()) {
-                "left" -> svc.swipe(left = true)
-                "right" -> svc.swipe(left = false)
-                else -> return ActionResult("Swipe which way, left or right?", ok = false)
+            "ui_swipe" -> when (val dir = a.args.optString("direction").lowercase().trim()) {
+                "left", "right", "up", "down" -> svc.swipe(dir)
+                else -> return ActionResult("Swipe which way: left, right, up, or down?", ok = false)
             }
+            "ui_long_press_number" -> svc.longPressNumber(a.args.optInt("number", -1))
+            "ui_notifications" -> svc.openNotificationsShade()
+            "ui_quick_settings" -> svc.openQuickSettings()
             "ui_type" -> svc.typeText(a.args.optString("text"))
             "ui_back" -> svc.back()
             "ui_home" -> svc.home()
