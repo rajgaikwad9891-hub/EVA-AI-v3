@@ -27,7 +27,6 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.eva.ai.ui.components.*
 import com.eva.ai.ui.theme.EvaColors
 import com.eva.ai.vm.AssistantUi
@@ -37,11 +36,13 @@ import com.eva.ai.vm.UiMessage
 fun ChatScreen(
     ui: AssistantUi, online: Boolean, hasKey: Boolean,
     onBack: () -> Unit, onSend: (String) -> Unit, onNew: () -> Unit, onVoice: () -> Unit,
-    onAttach: (android.net.Uri) -> Unit, onConfirm: () -> Unit, onCancelAction: () -> Unit, onDismissNotice: () -> Unit
+    onAttach: (android.net.Uri) -> Unit, onAttachDoc: (android.net.Uri) -> Unit, onClearAttach: () -> Unit,
+    onConfirm: () -> Unit, onCancelAction: () -> Unit, onDismissNotice: () -> Unit
 ) {
     var input by remember { mutableStateOf("") }
     val list = rememberLazyListState()
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { it?.let(onAttach) }
+    val docPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(onAttachDoc) }
     LaunchedEffect(ui.messages.size, ui.messages.lastOrNull()?.text?.length) {
         if (ui.messages.isNotEmpty()) list.animateScrollToItem(ui.messages.lastIndex)
     }
@@ -90,7 +91,7 @@ fun ChatScreen(
                 if (ui.messages.isEmpty()) item {
                     Box(Modifier.fillMaxWidth().glass(18.dp).padding(16.dp)) {
                         Text(
-                            "Ask EVA anything — type below or tap the mic. EVA answers in the language you write in.",
+                            "Ask EVA anything — type below, attach an image or PDF/doc, or tap the mic. EVA answers in the language you write in.",
                             color = EvaColors.TextDim,
                             style = MaterialTheme.typography.bodyMedium
                         )
@@ -103,6 +104,22 @@ fun ChatScreen(
                         Box(Modifier.glass(16.dp).padding(horizontal = 14.dp, vertical = 10.dp)) {
                             Text("EVA is thinking…", color = EvaColors.TextDim, style = MaterialTheme.typography.bodySmall)
                         }
+                    }
+                }
+            }
+
+            ui.attachmentLabel?.let { label ->
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .glass(14.dp)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(label, color = EvaColors.Cyan, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    IconButton(onClick = onClearAttach, modifier = Modifier.size(24.dp)) {
+                        Icon(Icons.Rounded.Close, "Remove attachment", tint = EvaColors.TextDim, modifier = Modifier.size(16.dp))
                     }
                 }
             }
@@ -124,14 +141,20 @@ fun ChatScreen(
                     .padding(horizontal = 14.dp, vertical = 10.dp)
                     .heightIn(min = 54.dp)
                     .glass(27.dp, strong = true)
-                    .padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                    .padding(start = 6.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
                     onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(34.dp)
                 ) {
-                    Icon(Icons.Rounded.Image, "Attach image", tint = EvaColors.TextDim, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Rounded.Image, "Attach image", tint = EvaColors.TextDim, modifier = Modifier.size(19.dp))
+                }
+                IconButton(
+                    onClick = { docPicker.launch(arrayOf("application/pdf", "text/*", "application/json")) },
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(Icons.Rounded.AttachFile, "Attach PDF or document", tint = EvaColors.TextDim, modifier = Modifier.size(19.dp))
                 }
                 Box(
                     Modifier.weight(1f).padding(horizontal = 6.dp),
@@ -149,8 +172,8 @@ fun ChatScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-                IconButton(onClick = onVoice, modifier = Modifier.size(36.dp)) {
-                    Icon(Icons.Rounded.Mic, "Voice mode", tint = EvaColors.TextDim, modifier = Modifier.size(21.dp))
+                IconButton(onClick = onVoice, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Rounded.Mic, "Voice mode", tint = EvaColors.TextDim, modifier = Modifier.size(20.dp))
                 }
                 Spacer(Modifier.width(4.dp))
                 Box(
@@ -160,7 +183,7 @@ fun ChatScreen(
                         .background(Brush.linearGradient(listOf(Color(0xFF5D7BFF), Color(0xFF8A5CFF))))
                         .border(1.dp, Color(0x88FFFFFF), CircleShape)
                         .clickable {
-                            if (input.isNotBlank()) {
+                            if (input.isNotBlank() || ui.attachmentLabel != null) {
                                 onSend(input)
                                 input = ""
                             }

@@ -26,7 +26,12 @@ data class Settings(
     val localLlmEndpoint: String = DEFAULT_LOCAL_ENDPOINT,
     val localLlmModel: String = DEFAULT_LOCAL_MODEL,
     /** Floating EVA orb drawn over other apps (needs the "Display over other apps" permission). */
-    val overlayEnabled: Boolean = false
+    val overlayEnabled: Boolean = false,
+    /** Scheduled daily morning briefing (weather, reminders, headlines). */
+    val briefingEnabled: Boolean = false,
+    val briefingHour: Int = 8,
+    val briefingMinute: Int = 0,
+    val briefingCity: String = "Ahmedabad"
 )
 
 class SettingsStore(private val ctx: Context) {
@@ -42,6 +47,10 @@ class SettingsStore(private val ctx: Context) {
         val LOCAL_URL = stringPreferencesKey("local_llm_url")
         val LOCAL_MODEL = stringPreferencesKey("local_llm_model")
         val OVERLAY = booleanPreferencesKey("overlay_on")
+        val BRIEF_ON = booleanPreferencesKey("briefing_on")
+        val BRIEF_HOUR = intPreferencesKey("briefing_hour")
+        val BRIEF_MIN = intPreferencesKey("briefing_min")
+        val BRIEF_CITY = stringPreferencesKey("briefing_city")
     }
 
     val flow: Flow<Settings> = ctx.evaDataStore.data.map { p ->
@@ -57,7 +66,11 @@ class SettingsStore(private val ctx: Context) {
             localLlmEnabled = p[K.LOCAL_ON] ?: d.localLlmEnabled,
             localLlmEndpoint = p[K.LOCAL_URL] ?: d.localLlmEndpoint,
             localLlmModel = p[K.LOCAL_MODEL] ?: d.localLlmModel,
-            overlayEnabled = p[K.OVERLAY] ?: d.overlayEnabled
+            overlayEnabled = p[K.OVERLAY] ?: d.overlayEnabled,
+            briefingEnabled = p[K.BRIEF_ON] ?: d.briefingEnabled,
+            briefingHour = p[K.BRIEF_HOUR] ?: d.briefingHour,
+            briefingMinute = p[K.BRIEF_MIN] ?: d.briefingMinute,
+            briefingCity = p[K.BRIEF_CITY] ?: d.briefingCity
         )
     }
 
@@ -73,4 +86,10 @@ class SettingsStore(private val ctx: Context) {
         it[K.LOCAL_MODEL] = model.trim().ifEmpty { DEFAULT_LOCAL_MODEL }
     }
     suspend fun setOverlay(v: Boolean) = ctx.evaDataStore.edit { it[K.OVERLAY] = v }
+    suspend fun setBriefing(enabled: Boolean, hour: Int, minute: Int, city: String) = ctx.evaDataStore.edit {
+        it[K.BRIEF_ON] = enabled
+        it[K.BRIEF_HOUR] = hour.coerceIn(0, 23)
+        it[K.BRIEF_MIN] = minute.coerceIn(0, 59)
+        it[K.BRIEF_CITY] = city.trim().ifEmpty { "Ahmedabad" }
+    }
 }

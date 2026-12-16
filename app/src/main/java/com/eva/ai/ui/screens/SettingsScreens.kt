@@ -10,6 +10,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -25,6 +27,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.eva.ai.data.MemoryEntity
 import com.eva.ai.data.Settings
 import com.eva.ai.service.EvaFloatingOverlayService
 import com.eva.ai.service.EvaNotificationListener
@@ -51,11 +54,13 @@ private fun Row2(icon: ImageVector, title: String, sub: String? = null, onClick:
     }
 }
 
+@Suppress("UNUSED_PARAMETER")
 @Composable
 fun SettingsScreen(
     s: Settings, onBack: () -> Unit, onApi: () -> Unit, onLang: () -> Unit, onHistory: () -> Unit,
-    onNotes: () -> Unit, onReminders: () -> Unit, onAbout: () -> Unit,
-    onSpeak: (Boolean) -> Unit, onWake: (Boolean) -> Unit, onOverlay: (Boolean) -> Unit
+    onNotes: () -> Unit, onReminders: () -> Unit, onMemory: () -> Unit, onAbout: () -> Unit,
+    onSpeak: (Boolean) -> Unit, onWake: (Boolean) -> Unit, onOverlay: (Boolean) -> Unit,
+    onBriefing: (Boolean, Int, Int, String) -> Unit, onRunBriefing: () -> Unit
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -67,18 +72,63 @@ fun SettingsScreen(
         if (granted) { onWake(true); WakeWordService.start(ctx) } else wakeNote = "Microphone permission is required for Hey EVA."
     }
     var overlayNote by remember { mutableStateOf<String?>(null) }
-    // "Display over other apps" is a special permission: the user grants it on a system screen, then we check on return.
     val overlayLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (AndroidSettings.canDrawOverlays(ctx)) { overlayNote = null; onOverlay(true); EvaFloatingOverlayService.start(ctx) }
         else overlayNote = "Allow “Display over other apps” for EVA AI to show the floating orb."
     }
+
+    var briefCity by remember(s.briefingCity) { mutableStateOf(s.briefingCity) }
+    var briefHour by remember(s.briefingHour) { mutableIntStateOf(s.briefingHour) }
+    var briefMsg by remember { mutableStateOf<String?>(null) }
+
     EvaScreen {
         Column(Modifier.fillMaxSize()) {
             TopBar("Settings", onBack)
             Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row2(Icons.Rounded.Key, "API Configuration", "Gemini key, model, connection test", onApi)
-                Row2(Icons.Rounded.Translate, "Language", "Automatic detection (optional recognition hint)", onLang)
-                Row2(Icons.Rounded.RecordVoiceOver, "Speak replies aloud", "Text-to-speech in the detected language") { Switch(s.speakReplies, onSpeak) }
+                Row2(Icons.Rounded.Key, "API Configuration", "Gemini key, Groq backup, model & Local LLM", onApi)
+                Row2(Icons.Rounded.Psychology, "Personal Memory", "Long-term facts EVA remembers across chats", onMemory)
+                Row2(Icons.Rounded.RecordVoiceOver, "Speak replies aloud", "Text-to-speech in Voice & Chat (auto-detected language)") { Switch(s.speakReplies, onSpeak) }
+
+                // Scheduled Daily Morning Briefing (OpenJarvis-style Operative)
+                Row2(
+                    Icons.Rounded.WbSunny,
+                    "Daily Morning Briefing",
+                    if (s.briefingEnabled) "Scheduled daily at %02d:%02d · %s".format(s.briefingHour, s.briefingMinute, s.briefingCity)
+                    else "Auto weather, reminders & top headlines every morning"
+                ) {
+                    Switch(s.briefingEnabled, { on ->
+                        onBriefing(on, briefHour, 0, briefCity)
+                        briefMsg = if (on) "Scheduled daily at %02d:00 for %s".format(briefHour, briefCity.ifBlank { "Ahmedabad" }) else "Morning briefing paused."
+                    })
+                }
+                if (s.briefingEnabled) {
+                    Column(Modifier.fillMaxWidth().glass(16.dp).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            briefCity, { briefCity = it }, singleLine = true,
+                            label = { Text("City for weather") },
+                            modifier = Modifier.fillMaxWidth(), colors = evaFieldColors()
+                        )
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(6, 7, 8, 9, 10).forEach { h ->
+                                FilterChip(
+                                    selected = briefHour == h,
+                                    onClick = { briefHour = h; onBriefing(true, h, 0, briefCity); briefMsg = "Briefing time updated to %02d:00".format(h) },
+                                    label = { Text("%02d:00".format(h)) }
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { onBriefing(true, briefHour, 0, briefCity); briefMsg = "Saved city: $briefCity" }) {
+                                Text("Save City", color = EvaColors.Cyan)
+                            }
+                            TextButton(onClick = { onRunBriefing(); briefMsg = "Briefing running — check notification & history!" }) {
+                                Text("Run Briefing Now", color = Color(0xFF69F0AE))
+                            }
+                        }
+                        briefMsg?.let { Text(it, color = EvaColors.TextDim, style = MaterialTheme.typography.bodySmall) }
+                    }
+                }
+
                 Row2(Icons.Rounded.Hearing, "“Hey EVA” wake word", "Foreground service · uses offline Vosk + AEC when installed") {
                     Switch(s.wakeWord, { on ->
                         if (!on) { onWake(false); WakeWordService.stop(ctx) }
@@ -151,11 +201,74 @@ fun SettingsScreen(
 }
 
 @Composable
+fun MemoryScreen(
+    memories: List<MemoryEntity>,
+    onAdd: (String) -> Unit,
+    onDelete: (Long) -> Unit,
+    onClearAll: () -> Unit,
+    onBack: () -> Unit
+) {
+    var draft by remember { mutableStateOf("") }
+    EvaScreen {
+        Column(Modifier.fillMaxSize()) {
+            TopBar("Personal Memory", onBack) {
+                if (memories.isNotEmpty()) {
+                    TextButton(onClick = onClearAll) { Text("Clear all", color = Color(0xFFFF8A80)) }
+                }
+            }
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "EVA automatically recalls relevant memories in every chat, and saves new ones whenever you say “remember that…” or “yaad rakhna…”. Everything stays private on your phone.",
+                    color = EvaColors.TextDim, style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    draft, { draft = it },
+                    label = { Text("Add a memory (e.g. I live in Ahmedabad)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = evaFieldColors(),
+                    singleLine = true
+                )
+                GradientButton("Save to Memory", { onAdd(draft); draft = "" }, enabled = draft.isNotBlank())
+            }
+            LazyColumn(
+                Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (memories.isEmpty()) item {
+                    Box(Modifier.fillMaxWidth().glass(18.dp).padding(16.dp)) {
+                        Text("No memories saved yet.", color = EvaColors.TextDim, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+                items(memories, key = { it.id }) { m ->
+                    Row(
+                        Modifier.fillMaxWidth().glass(16.dp).padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, null, tint = EvaColors.Cyan, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Text(m.content, color = Color.White, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { onDelete(m.id) }) {
+                            Icon(Icons.Rounded.DeleteOutline, "Delete memory", tint = Color(0xFFFF8A80))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun ApiScreen(vm: AssistantViewModel, s: Settings, onBack: () -> Unit) {
     val ks by vm.keyState.collectAsState()
     var key by remember { mutableStateOf("") }
     var show by remember { mutableStateOf(false) }
     var model by remember(s.model) { mutableStateOf(s.model) }
+
+    val gks by vm.groqKeyState.collectAsState()
+    var groqKey by remember { mutableStateOf("") }
+    var showGroq by remember { mutableStateOf(false) }
+
     val local by vm.localStatus.collectAsState()
     var llmUrl by remember(s.localLlmEndpoint) { mutableStateOf(s.localLlmEndpoint) }
     var llmModel by remember(s.localLlmModel) { mutableStateOf(s.localLlmModel) }
@@ -184,6 +297,7 @@ fun ApiScreen(vm: AssistantViewModel, s: Settings, onBack: () -> Unit) {
                 DarkButton("Test connection", { vm.testKey() })
                 if (ks.hasKey) DarkButton("Remove key", { vm.removeKey() })
                 ks.status?.let { Text(it, color = if (ks.ok == false) Color(0xFFFFB4C8) else EvaColors.TextDim, style = MaterialTheme.typography.bodySmall) }
+
                 Text("Model", color = Color.White, style = MaterialTheme.typography.titleMedium)
                 OutlinedTextField(model, { model = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), colors = evaFieldColors(), label = { Text("Gemini model name") })
                 var modelSaved by remember { mutableStateOf<String?>(null) }
@@ -194,9 +308,44 @@ fun ApiScreen(vm: AssistantViewModel, s: Settings, onBack: () -> Unit) {
                 }
                 DarkButton("Save model", { val clean = model.trim().lowercase(); model = clean; vm.setModel(clean); modelSaved = "Saved model: $clean" })
                 modelSaved?.let { Text(it, color = Color(0xFF69F0AE), style = MaterialTheme.typography.bodySmall) }
+                Text(
+                    "Auto-fallback is active: if your selected model returns HTTP 503 or 429, EVA automatically retries and switches across Gemini models.",
+                    color = EvaColors.TextFaint, style = MaterialTheme.typography.bodySmall
+                )
                 Row2(Icons.Rounded.Public, "Live web grounding", "Lets Gemini use Google Search for current facts (may need a billing-enabled key)") {
                     Switch(s.grounding, { vm.setGrounding(it) })
                 }
+
+                // Optional Groq Free Backup API (0.3s fallback when Gemini is overloaded)
+                Text("Groq Backup API (Optional · Free 0.3s Fallback)", color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Row(Modifier.fillMaxWidth().glass(16.dp).padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val (gTxt, gCol) = when {
+                        gks.testing -> "Testing…" to Color(0xFFFFCC80)
+                        gks.ok == true -> "Connected" to Color(0xFF69F0AE)
+                        gks.ok == false -> "Problem" to Color(0xFFFF8A80)
+                        gks.hasKey -> "Backup Ready" to Color(0xFF40C4FF)
+                        else -> "Not configured" to EvaColors.TextDim
+                    }
+                    Text("Groq Status: ", color = EvaColors.TextDim); Text(gTxt, color = gCol, style = MaterialTheme.typography.titleMedium)
+                }
+                if (gks.hasKey) Text("Saved Groq key: ${vm.maskedGroqKey()}", color = EvaColors.TextDim, style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(
+                    groqKey, { groqKey = it }, label = { Text(if (gks.hasKey) "Replace Groq key" else "Groq API key (gsk_...)") }, singleLine = true,
+                    visualTransformation = if (showGroq) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = { IconButton({ showGroq = !showGroq }) { Icon(if (showGroq) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility, "Toggle", tint = Color.White) } },
+                    modifier = Modifier.fillMaxWidth(), colors = evaFieldColors()
+                )
+                GradientButton(if (gks.hasKey) "Update Groq key" else "Save Groq key", { vm.saveGroqKey(groqKey); groqKey = "" }, enabled = groqKey.isNotBlank())
+                if (gks.hasKey) {
+                    DarkButton("Test Groq backup", { vm.testGroqKey() })
+                    DarkButton("Remove Groq key", { vm.removeGroqKey() })
+                }
+                gks.status?.let { Text(it, color = if (gks.ok == false) Color(0xFFFFB4C8) else EvaColors.TextDim, style = MaterialTheme.typography.bodySmall) }
+                Text(
+                    "Get a free key at console.groq.com. If all Gemini models return HTTP 503/429, EVA seamlessly switches to Groq (llama-3.3-70b-versatile) so you never see an error.",
+                    color = EvaColors.TextFaint, style = MaterialTheme.typography.bodySmall
+                )
+
                 Text("Local LLM (Ollama / llama.cpp)", color = Color.White, style = MaterialTheme.typography.titleMedium)
                 Row2(Icons.Rounded.Memory, "Use Local LLM", "Replies come from your own server instead of Gemini. Also used automatically when no Gemini key is saved.") {
                     Switch(s.localLlmEnabled, { vm.setLocalLlmEnabled(it) })
@@ -220,8 +369,8 @@ fun ApiScreen(vm: AssistantViewModel, s: Settings, onBack: () -> Unit) {
                     color = EvaColors.TextFaint, style = MaterialTheme.typography.bodySmall
                 )
                 Text(
-                    "Your key is encrypted with an Android Keystore key on this device and sent only to Google's Gemini API over HTTPS. " +
-                        "It is not in the app's source code. For a shared or published app, put the key on a backend proxy instead of the device.",
+                    "Your keys are encrypted with an Android Keystore key on this device and sent only to Google's Gemini API or Groq over HTTPS. " +
+                        "They are not in the app's source code. For a shared or published app, put keys on a backend proxy instead of the device.",
                     color = EvaColors.TextFaint, style = MaterialTheme.typography.bodySmall
                 )
             }
@@ -262,10 +411,10 @@ fun AboutScreen(onBack: () -> Unit) {
             Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 GlowMicOrb(Modifier.fillMaxWidth(0.5f).aspectRatio(1f))
                 Text("EVA AI Personal Assistant", style = MaterialTheme.typography.headlineMedium, color = Color.White)
-                Text("Version 3.6.0", color = EvaColors.TextDim)
+                Text("Version 3.8.0", color = EvaColors.TextDim)
                 Text(
-                    "Powered by Google Gemini, optional Local LLM, and offline Vosk + Hardware AEC wake-word engine. Weather: Open-Meteo. Currency: Frankfurter (ECB). News: Google News RSS.\n\n" +
-                        "Privacy: chats, notes and reminders stay on this phone. Text you send to EVA goes to Google's Gemini API to get a reply; wake-word audio runs 100% on-device when Vosk is installed.",
+                    "Powered by Google Gemini (with multi-model auto-retry & optional Groq backup), local Long-Term Personal Memory, Scheduled Morning Briefing, PDF/Document Reader, optional Local LLM, and offline Vosk + Hardware AEC wake-word engine. Weather: Open-Meteo. Currency: Frankfurter (ECB). News: Google News RSS.\n\n" +
+                        "Privacy: chats, memories, notes and reminders stay on this phone. Wake-word audio runs 100% on-device when Vosk is installed.",
                     color = EvaColors.TextDim, style = MaterialTheme.typography.bodyMedium
                 )
             }

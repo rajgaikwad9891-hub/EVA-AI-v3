@@ -17,7 +17,10 @@ import kotlinx.coroutines.flow.StateFlow
 
 /** Tiny manual DI container (keeps the project dependency-light and easy to read). */
 class ServiceLocator(val app: Context) {
-    val db: EvaDb = Room.databaseBuilder(app, EvaDb::class.java, "eva.db").build()
+    val db: EvaDb = Room.databaseBuilder(app, EvaDb::class.java, "eva.db")
+        .addMigrations(EvaDb.MIGRATION_1_2)
+        .fallbackToDestructiveMigration()
+        .build()
     val keys = SecureKeyStore(app)
     val settings = SettingsStore(app)
     val gemini = GeminiClient()

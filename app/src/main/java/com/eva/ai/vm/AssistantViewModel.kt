@@ -46,6 +46,7 @@ data class AssistantUi(
     val notice: String? = null,
     val pending: PendingAction? = null,
     val lastReply: String = "",
+    val attachmentLabel: String? = null,
     /** Voice "car mode on/off": short spoken replies and automatic re-listening after each reply. */
     val carMode: Boolean = false,
     /** Continuous hands-free command loop ("hands-free on/off"): keeps listening across commands without repeating "Hey EVA". */
@@ -66,12 +67,17 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     val sessions = dao.sessions()
     val notes = dao.notes()
     val reminders = dao.reminders()
+    val memories = dao.memories()
 
     private val _ui = MutableStateFlow(AssistantUi())
     val ui: StateFlow<AssistantUi> = _ui
 
     private val _keyState = MutableStateFlow(KeyState(loc.keys.hasKey()))
     val keyState: StateFlow<KeyState> = _keyState
+
+    private val _groqKeyState = MutableStateFlow(KeyState(loc.keys.hasGroqKey()))
+    val groqKeyState: StateFlow<KeyState> = _groqKeyState
+
     data class KeyState(val hasKey: Boolean, val status: String? = null, val ok: Boolean? = null, val testing: Boolean = false)
 
     private var listenJob: Job? = null
@@ -79,6 +85,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     private var conversation = false
     private var retries = 0
     private var pendingImage: String? = null
+    private var pendingDoc: AttachedDoc? = null
     private var nextId = 1L
     private var carMode = false
     private var handsFree = false
@@ -103,11 +110,13 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     // ---------- sessions ----------
     fun newSession() {
         stopEverything()
+        pendingImage = null; pendingDoc = null
         _ui.value = AssistantUi(carMode = carMode, handsFree = handsFree)
     }
 
     fun openSession(id: Long) = viewModelScope.launch {
         stopEverything()
+        pendingImage = null; pendingDoc = null
         val s = dao.session(id) ?: return@launch
         val msgs = dao.messages(id).map { UiMessage(it.id, it.role, it.text, it.live) }
         _ui.value = AssistantUi(sessionId = id, title = s.title, messages = msgs, carMode = carMode, handsFree = handsFree)
@@ -126,8 +135,9 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startWithPrompt(prompt: String, spoken: Boolean = false) { newSession(); send(prompt, spoken = spoken) }
 
-    // ---------- sending ----------
+    // ---------- attachments (Image + PDF / Text Document) ----------
     fun attachImage(uri: Uri) = viewModelScope.launch {
+        pendingDoc = null
         pendingImage = withContext(Dispatchers.IO) {
             try {
                 val src = getApplication<Application>().contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return@withContext null
@@ -137,27 +147,60 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
                 Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
             } catch (e: Exception) { null }
         }
-        _ui.update { it.copy(notice = if (pendingImage != null) "Image attached — now ask something about it." else "Couldn't read that image.") }
+        _ui.update {
+            it.copy(
+                attachmentLabel = if (pendingImage != null) "Image attached" else null,
+                notice = if (pendingImage != null) "Image attached — ask anything about it." else "Couldn't read that image."
+            )
+        }
     }
 
-    fun hasPendingImage() = pendingImage != null
+    fun attachDocument(uri: Uri) = viewModelScope.launch {
+        pendingImage = null
+        val res = DocumentReader.read(getApplication(), uri)
+        res.onSuccess { doc ->
+            pendingDoc = doc
+            _ui.update {
+                it.copy(
+                    attachmentLabel = "📄 ${doc.fileName}",
+                    notice = "Attached ${doc.fileName} — ask EVA to summarize or answer questions about it."
+                )
+            }
+        }.onFailure { err ->
+            pendingDoc = null
+            _ui.update { it.copy(attachmentLabel = null, notice = err.message ?: "Couldn't read that document.") }
+        }
+    }
+
+    fun clearAttachment() {
+        pendingImage = null; pendingDoc = null
+        _ui.update { it.copy(attachmentLabel = null) }
+    }
+
+    fun hasPendingImage() = pendingImage != null || pendingDoc != null
 
     fun send(text: String, spoken: Boolean = false) {
         val t = text.trim()
-        if (t.isEmpty() && pendingImage == null) return
+        if (t.isEmpty() && pendingImage == null && pendingDoc == null) return
+        val fallbackPrompt = when {
+            pendingDoc != null -> "Summarize this document (${pendingDoc!!.fileName}) and highlight key points."
+            else -> "Describe this image."
+        }
         sendJob?.cancel()
-        sendJob = viewModelScope.launch { handle(t.ifEmpty { "Describe this image." }, spoken) }
+        sendJob = viewModelScope.launch { handle(t.ifEmpty { fallbackPrompt }, spoken) }
     }
 
     private suspend fun handle(text: String, spoken: Boolean) {
         val image = pendingImage; pendingImage = null
+        val doc = pendingDoc; pendingDoc = null
         var sid = _ui.value.sessionId
         if (sid == 0L) {
             sid = dao.insertSession(SessionEntity(title = text.take(48), updatedAt = System.currentTimeMillis(), voice = spoken))
             _ui.update { it.copy(sessionId = sid, title = text.take(48)) }
         }
-        addMessage(sid, "user", text, hasImage = image != null)
-        _ui.update { it.copy(busy = true, notice = null, voice = if (spoken) VoiceState.Thinking else it.voice) }
+        val userLabel = if (doc != null) "[📄 ${doc.fileName}]\n$text" else text
+        addMessage(sid, "user", userLabel, hasImage = image != null)
+        _ui.update { it.copy(busy = true, notice = null, attachmentLabel = null, voice = if (spoken) VoiceState.Thinking else it.voice) }
 
         // 1. Voice confirmation ("yes" / "cancel") for an active risky-action overlay card.
         val a11y = EvaAccessibilityService.instance
@@ -223,19 +266,28 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        // 7. Instant on-device phone control (show numbers, tap 5, scroll, swipe, back, home) runs at 0 ms even when online.
+        // 7. On-demand Morning Briefing ("morning briefing" / "daily briefing" / "aaj ka briefing").
+        if (isBriefingRequest(text)) {
+            val s = settings.value
+            val summary = MorningBriefingWorker.buildBriefing(getApplication(), s.briefingCity, s.userName)
+            reply(sid, summary, null, spoken)
+            return
+        }
+
+        // 8. Instant on-device phone control (show numbers, tap 5, scroll, swipe, back, home) runs at 0 ms even when online.
         LocalCommands.parseFastPhoneControl(text)?.let { fastChain ->
             runChain(sid, fastChain, spoken)
             return
         }
 
         val key = loc.keys.load()
+        val groqKey = loc.keys.loadGroq()
         val isOnline = loc.isOnlineNow()
         val s = settings.value
-        // Local LLM is used when the user turned it on, or when there is no Gemini key at all.
-        val useLocal = key == null || s.localLlmEnabled
+        // Local LLM is used when the user turned it on, or when neither Gemini nor Groq key is saved.
+        val useLocal = (key == null && groqKey == null) || s.localLlmEnabled
         // Offline / no-key path: local commands first (single or 2-step chain). Never pretend Gemini is available.
-        if (!isOnline || key == null) {
+        if (!isOnline || (key == null && groqKey == null)) {
             val chain = LocalCommands.parseAll(text)
             if (chain != null) { runChain(sid, chain, spoken); return }
             if (!useLocal) {
@@ -244,35 +296,77 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
+        // Recall relevant long-term personal memories before calling the AI model.
+        val relevantMemories = recallMemories(text)
+
         val history = dao.messages(sid).filter { !it.live }.takeLast(24)
         val turns = history.mapIndexed { i, m ->
-            Turn(m.role, m.text, if (m.role == "user" && i == history.lastIndex) image else null)
+            val isLastUser = m.role == "user" && i == history.lastIndex
+            when {
+                isLastUser && doc?.inlineBase64 != null ->
+                    Turn(m.role, m.text, imageBase64 = doc.inlineBase64, mimeType = doc.mimeType)
+                isLastUser && doc?.extractedText != null ->
+                    Turn(m.role, "Attached document (${doc.fileName}):\n\"\"\"\n${doc.extractedText}\n\"\"\"\n\nUser request: $text")
+                isLastUser && image != null ->
+                    Turn(m.role, m.text, imageBase64 = image, mimeType = "image/jpeg")
+                else -> Turn(m.role, m.text)
+            }
         }
         val sb = StringBuilder(); var grounded = false
         val placeholder = nextId++
         _ui.update { it.copy(messages = it.messages + UiMessage(placeholder, "model", "")) }
-        val source = if (key != null && !s.localLlmEnabled)
-            loc.gemini.stream(key, s.model, systemPrompt(), turns, s.grounding)
-        else
-            loc.localLlm.stream(s.localLlmEndpoint, s.localLlmModel, systemPrompt(local = true), turns)
         var failure: String? = null
         try {
-            source.collect { c ->
-                sb.append(c.text); if (c.grounded) grounded = true
-                val shown = display(sb.toString())
-                _ui.update { u -> u.copy(messages = u.messages.map { if (it.id == placeholder) it.copy(text = shown) else it }) }
+            when {
+                key != null && !s.localLlmEnabled -> {
+                    try {
+                        loc.gemini.stream(key, s.model, systemPrompt(memories = relevantMemories), turns, s.grounding).collect { c ->
+                            sb.append(c.text); if (c.grounded) grounded = true
+                            val shown = display(sb.toString())
+                            _ui.update { u -> u.copy(messages = u.messages.map { if (it.id == placeholder) it.copy(text = shown) else it }) }
+                        }
+                    } catch (e: GeminiException) {
+                        // Seamless fallback to Groq free API if Gemini is busy (503/429) and a Groq key is configured.
+                        if (sb.isEmpty() && groqKey != null && doc?.inlineBase64 == null) {
+                            loc.gemini.streamGroq(groqKey, systemPrompt(local = true, memories = relevantMemories), turns).collect { c ->
+                                sb.append(c.text)
+                                val shown = display(sb.toString())
+                                _ui.update { u -> u.copy(messages = u.messages.map { if (it.id == placeholder) it.copy(text = shown) else it }) }
+                            }
+                        } else {
+                            throw e
+                        }
+                    }
+                }
+                groqKey != null && !s.localLlmEnabled -> {
+                    loc.gemini.streamGroq(groqKey, systemPrompt(local = true, memories = relevantMemories), turns).collect { c ->
+                        sb.append(c.text)
+                        val shown = display(sb.toString())
+                        _ui.update { u -> u.copy(messages = u.messages.map { if (it.id == placeholder) it.copy(text = shown) else it }) }
+                    }
+                }
+                else -> {
+                    loc.localLlm.stream(s.localLlmEndpoint, s.localLlmModel, systemPrompt(local = true, memories = relevantMemories), turns).collect { c ->
+                        sb.append(c.text)
+                        val shown = display(sb.toString())
+                        _ui.update { u -> u.copy(messages = u.messages.map { if (it.id == placeholder) it.copy(text = shown) else it }) }
+                    }
+                }
             }
         } catch (e: GeminiException) {
             failure = e.userMessage
         } catch (e: LocalLlmException) {
-            failure = if (key == null) e.userMessage + "\n\nTip: you can also add a Gemini API key in Settings → API Configuration." else e.userMessage
+            failure = if (key == null && groqKey == null) e.userMessage + "\n\nTip: you can also add a Gemini or Groq API key in Settings → API Configuration." else e.userMessage
         }
         _ui.update { u -> u.copy(messages = u.messages.filterNot { it.id == placeholder }) }
         if (failure != null) { reply(sid, failure, null, spoken, isError = true); return }
         val full = sb.toString()
-        // Small local models sometimes forget the tag: fall back to the script of the reply so TTS still matches.
-        val lang = Regex("\\[\\[LANG:([A-Za-z-]+)]]").find(full)?.groupValues?.get(1)
-            ?: if (useLocal) guessLang(display(full)) else null
+
+        // Extract and persist any [[MEMORY:...]] facts the AI learned from the user.
+        extractAndSaveMemories(full)
+
+        // If a model omits the [[LANG:...]] tag, infer from script so TTS still speaks in the right language.
+        val lang = Regex("\\[\\[LANG:([A-Za-z-]+)]]").find(full)?.groupValues?.get(1) ?: guessLang(display(full))
         var shown = display(full)
         if (grounded) shown += "\n\n🌐 Used live Google Search results."
         val action = EvaAction.parse(full)
@@ -292,9 +386,42 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun isBriefingRequest(text: String): Boolean {
+        val l = text.lowercase().trim()
+        return l in setOf("morning briefing", "daily briefing", "briefing", "aaj ka briefing", "morning digest") ||
+            l.contains("morning briefing") || l.contains("daily briefing") || l.contains("aaj ka briefing")
+    }
+
+    private suspend fun recallMemories(query: String): List<String> {
+        val all = dao.allMemoriesNow()
+        if (all.isEmpty()) return emptyList()
+        val tokens = query.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length >= 3 }.toSet()
+        val scored = all.mapIndexed { idx, m ->
+            val hay = (m.content + " " + m.tags).lowercase()
+            val overlap = tokens.count { hay.contains(it) }
+            val recencyBonus = if (idx < 4) 1 else 0
+            (overlap * 3 + recencyBonus) to m.content
+        }.sortedByDescending { it.first }
+        return scored.take(6).map { it.second }
+    }
+
+    private suspend fun extractAndSaveMemories(raw: String) {
+        val matches = Regex("\\[\\[MEMORY:([^\\]]+)]]").findAll(raw).map { it.groupValues[1].trim() }.filter { it.length >= 4 }.toList()
+        if (matches.isEmpty()) return
+        val existing = dao.allMemoriesNow().map { it.content.lowercase() }.toSet()
+        val now = System.currentTimeMillis()
+        matches.forEach { fact ->
+            if (fact.lowercase() !in existing) {
+                dao.insertMemory(MemoryEntity(content = fact, tags = "", createdAt = now))
+            }
+        }
+    }
+
     private fun display(raw: String): String =
         raw.replace(Regex("(?s)<think>.*?(?:</think>|\\z)"), "")   // reasoning models (deepseek-r1, qwen3 ...) may emit this
-            .replace(Regex("\\[\\[LANG:[^\\]]*]]"), "").substringBefore("[[ACTION").trim()
+            .replace(Regex("\\[\\[LANG:[^\\]]*]]"), "")
+            .replace(Regex("\\[\\[MEMORY:[^\\]]*]]"), "")
+            .substringBefore("[[ACTION").trim()
 
     private fun guessLang(t: String): String? = when {
         Regex("[\\u0400-\\u04FF]").containsMatchIn(t) -> "ru-RU"
@@ -334,20 +461,22 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun reply(sid: Long, text: String, lang: String?, spoken: Boolean, isError: Boolean = false) {
         addMessage(sid, "model", text)
         _ui.update { it.copy(busy = false, lastReply = text, notice = if (isError) text else it.notice) }
-        if (spoken && (settings.value.speakReplies || carMode || handsFree)) speak(text, lang) else finishTurn(spoken)
+        // Speak replies aloud in both Voice screen and Chat screen when Speak Replies is ON.
+        // Only reopen the mic after TTS when the turn originated from voice (spoken == true).
+        val shouldSpeak = (spoken && (settings.value.speakReplies || carMode || handsFree)) || (!isError && settings.value.speakReplies)
+        if (shouldSpeak) speak(text, lang ?: guessLang(text), reopenMic = spoken) else finishTurn(spoken)
     }
 
-    private suspend fun speak(text: String, lang: String?) {
+    private suspend fun speak(text: String, lang: String?, reopenMic: Boolean = true) {
         _ui.update { it.copy(voice = VoiceState.Speaking) }
         tts.speak(forSpeech(text), lang)?.let { w -> _ui.update { it.copy(notice = w) } }
-        finishTurn(true)
+        finishTurn(reopenMic)
     }
 
     /** After TTS (or a silent reply) the mic re-opens in voice mode, car mode, or continuous hands-free mode. */
     private fun finishTurn(spoken: Boolean = false) {
         _ui.update { it.copy(voice = VoiceState.Idle, busy = false) }
         val keepListening = conversation || ((carMode || handsFree) && spoken)
-        // Also reopen mic when a voice confirmation dialog is pending so user can say "allow" / "haan" / "cancel" hands-free.
         if (keepListening) startListening()
     }
 
@@ -442,7 +571,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         _ui.update { it.copy(voice = VoiceState.Idle, partial = "", level = 0f, busy = false) }
     }
 
-    // ---------- API key ----------
+    // ---------- API keys (Gemini + optional Groq backup) ----------
     fun saveKey(k: String) {
         if (k.isBlank()) { _keyState.value = KeyState(loc.keys.hasKey(), "Enter a key first.", false); return }
         loc.keys.save(k); _keyState.value = KeyState(true, "Key saved securely on this device.", true)
@@ -457,7 +586,21 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun maskedKey(): String = loc.keys.load()?.let { if (it.length > 8) it.take(4) + "••••••••" + it.takeLast(4) else "••••••••" } ?: ""
 
-    // ---------- settings / productivity ----------
+    fun saveGroqKey(k: String) {
+        if (k.isBlank()) { _groqKeyState.value = KeyState(loc.keys.hasGroqKey(), "Enter a Groq key first.", false); return }
+        loc.keys.saveGroq(k); _groqKeyState.value = KeyState(true, "Groq backup key saved securely.", true)
+    }
+    fun removeGroqKey() { loc.keys.clearGroq(); _groqKeyState.value = KeyState(false, "Groq backup key removed.", null) }
+    fun testGroqKey() = viewModelScope.launch {
+        val k = loc.keys.loadGroq() ?: run { _groqKeyState.value = KeyState(false, "No Groq key saved yet.", false); return@launch }
+        _groqKeyState.value = KeyState(true, "Testing Groq…", null, testing = true)
+        _groqKeyState.value = try {
+            KeyState(true, loc.gemini.testGroq(k), true)
+        } catch (e: GeminiException) { KeyState(true, e.userMessage, false) }
+    }
+    fun maskedGroqKey(): String = loc.keys.loadGroq()?.let { if (it.length > 8) it.take(4) + "••••••••" + it.takeLast(4) else "••••••••" } ?: ""
+
+    // ---------- settings / memory / briefing / productivity ----------
     fun setModel(v: String) = viewModelScope.launch { loc.settings.setModel(v) }
     fun setProfile(n: String) = viewModelScope.launch { loc.settings.setProfile(n) }
     fun setLangHint(v: String) = viewModelScope.launch { loc.settings.setLangHint(v) }
@@ -477,6 +620,20 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         } catch (e: LocalLlmException) { LocalStatus(e.userMessage, false) }
     }
 
+    fun setBriefing(enabled: Boolean, hour: Int, minute: Int, city: String) = viewModelScope.launch {
+        loc.settings.setBriefing(enabled, hour, minute, city)
+        if (enabled) MorningBriefingWorker.scheduleNext(getApplication(), hour, minute)
+        else MorningBriefingWorker.cancel(getApplication())
+    }
+    fun runBriefingNow() { MorningBriefingWorker.runNow(getApplication()) }
+
+    fun addMemory(content: String) = viewModelScope.launch {
+        val clean = content.trim()
+        if (clean.isNotEmpty()) dao.insertMemory(MemoryEntity(content = clean, createdAt = System.currentTimeMillis()))
+    }
+    fun deleteMemory(id: Long) = viewModelScope.launch { dao.deleteMemory(id) }
+    fun deleteAllMemories() = viewModelScope.launch { dao.deleteAllMemories() }
+
     fun saveNote(n: NoteEntity) = viewModelScope.launch { dao.upsertNote(n.copy(updatedAt = System.currentTimeMillis())) }
     fun deleteNote(id: Long) = viewModelScope.launch { dao.deleteNote(id) }
     fun addReminder(text: String, at: Long) = viewModelScope.launch {
@@ -487,7 +644,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         ReminderWorker.cancel(getApplication(), id); dao.deleteReminder(id)
     }
 
-    private fun systemPrompt(local: Boolean = false): String {
+    private fun systemPrompt(local: Boolean = false, memories: List<String> = emptyList()): String {
         val now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, yyyy-MM-dd'T'HH:mm xxx"))
         val name = settings.value.userName.ifBlank { "the user" }
         val base = """
@@ -496,6 +653,8 @@ You are EVA, a JARVIS-like personal assistant running inside an Android app. The
 LANGUAGE: CRITICAL: ALWAYS reply strictly in the EXACT same language and script the user used (Russian -> Russian, Marathi -> Marathi, Punjabi -> Punjabi, Spanish -> Spanish, Gujarati -> Gujarati, Hindi -> Hindi, English -> English). NEVER switch to another language unless the user explicitly asks to translate. Always set the matching [[LANG:xx-XX]] tag so TTS speaks in that exact language. If the user writes Hinglish (Hindi in Roman letters), reply in Hinglish. If the user switches language in a new message, follow the new message. Never ask which language to use.
 
 FORMAT: The very first line of every reply must be exactly [[LANG:<BCP-47 tag>]] for the language you reply in (e.g. [[LANG:mr-IN]], [[LANG:hi-IN]], [[LANG:pa-IN]], [[LANG:gu-IN]], [[LANG:en-US]], [[LANG:ru-RU]], [[LANG:es-ES]]; for Hinglish use hi-IN). Then the reply. Keep replies short and natural when the user spoke by voice; use plain text, no markdown tables.
+
+PERSONAL MEMORY: When the user explicitly asks you to remember something ("remember that...", "yaad rakhna...") or shares an enduring personal preference/fact, add a hidden line [[MEMORY:<concise fact>]] at the end of your reply so it is saved locally on their phone. Never save passwords, PINs, OTPs, or payment details.
 
 DEVICE ACTIONS: When the user wants something done on the phone, answer briefly (say you are preparing/opening it — never claim it already succeeded), then add one final line: [[ACTION:{json}]] using one of:
 {"type":"open_app","name":"WhatsApp"}  {"type":"open_settings","page":"wifi|bluetooth|display|sound|battery|apps|location|notifications|main"}
@@ -520,6 +679,10 @@ HONESTY: You cannot see real-time information unless it comes from an action or 
 """.trimIndent()
         val a11yActive = com.eva.ai.service.EvaAccessibilityService.instance != null
         val extra = buildString {
+            if (memories.isNotEmpty()) {
+                append("\n\nSAVED PERSONAL MEMORIES ABOUT THE USER:\n")
+                memories.forEach { append("- $it\n") }
+            }
             if (a11yActive) append("\n\nSCREEN CONTROL STATUS: ACTIVE & ENABLED. You HAVE full Accessibility permission to click, tap, scroll, type, read the screen, and navigate apps via ui_tap, ui_numbers_show, ui_tap_number, ui_type, whatsapp_send, and ui_agent. NEVER say you do not have access to click on screen! Whenever the user asks to click/tap an option, find someone in an app, search inside an app, or do any on-screen task, ALWAYS emit the matching [[ACTION:{...}]] (prefer ui_tap for a visible button or ui_agent for multi-step app navigation).")
             if (local) append("\n\nREMINDER (most important): the very first line of your reply MUST be exactly [[LANG:xx-XX]] for the language the user wrote in, and the whole reply MUST be strictly in that same language and script. Never switch language. Do not print <think> tags or your reasoning.")
             if (carMode) append("\n\nCAR MODE IS ON: the user is driving. Reply in at most two short sentences (about 25 words), no lists, no markdown, no links, and never ask them to look at or touch the screen. Keep the exact-same-language rule and the [[LANG:xx-XX]] first line.")

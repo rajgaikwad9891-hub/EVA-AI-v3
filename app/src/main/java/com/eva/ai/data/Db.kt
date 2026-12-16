@@ -1,6 +1,8 @@
 package com.eva.ai.data
 
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "sessions")
@@ -39,6 +41,14 @@ data class ReminderEntity(
     val done: Boolean = false
 )
 
+@Entity(tableName = "memories", indices = [Index("createdAt")])
+data class MemoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val content: String,
+    val tags: String = "",
+    val createdAt: Long
+)
+
 @Dao
 interface EvaDao {
     // sessions + messages
@@ -69,16 +79,39 @@ interface EvaDao {
 
     // reminders
     @Query("SELECT * FROM reminders ORDER BY triggerAt ASC") fun reminders(): Flow<List<ReminderEntity>>
+    @Query("SELECT * FROM reminders WHERE done = 0 ORDER BY triggerAt ASC LIMIT 10") suspend fun upcomingRemindersNow(): List<ReminderEntity>
     @Insert suspend fun insertReminder(r: ReminderEntity): Long
     @Query("DELETE FROM reminders WHERE id = :id") suspend fun deleteReminder(id: Long)
     @Query("UPDATE reminders SET done = 1 WHERE id = :id") suspend fun markReminderDone(id: Long)
+
+    // long-term personal memories
+    @Query("SELECT * FROM memories ORDER BY createdAt DESC") fun memories(): Flow<List<MemoryEntity>>
+    @Query("SELECT * FROM memories ORDER BY createdAt DESC LIMIT 200") suspend fun allMemoriesNow(): List<MemoryEntity>
+    @Insert suspend fun insertMemory(m: MemoryEntity): Long
+    @Query("DELETE FROM memories WHERE id = :id") suspend fun deleteMemory(id: Long)
+    @Query("DELETE FROM memories") suspend fun deleteAllMemories()
 }
 
 @Database(
-    entities = [SessionEntity::class, MessageEntity::class, NoteEntity::class, ReminderEntity::class],
-    version = 1,
+    entities = [SessionEntity::class, MessageEntity::class, NoteEntity::class, ReminderEntity::class, MemoryEntity::class],
+    version = 2,
     exportSchema = false
 )
 abstract class EvaDb : RoomDatabase() {
     abstract fun dao(): EvaDao
+
+    companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `memories` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`content` TEXT NOT NULL, " +
+                        "`tags` TEXT NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_memories_createdAt` ON `memories` (`createdAt`)")
+            }
+        }
+    }
 }

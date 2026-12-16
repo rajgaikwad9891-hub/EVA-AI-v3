@@ -11,9 +11,9 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Stores the Gemini API key encrypted with an AES-256-GCM key that lives in the
- * Android Keystore (hardware-backed where available). The key material never leaves
- * the Keystore; only ciphertext is written to app-private storage. Nothing is logged.
+ * Stores API keys (Gemini primary + optional Groq backup) encrypted with an AES-256-GCM key
+ * that lives in the Android Keystore (hardware-backed where available). The key material never
+ * leaves the Keystore; only ciphertext is written to app-private storage. Nothing is logged.
  */
 class SecureKeyStore(context: Context) {
     private val prefs = context.getSharedPreferences("eva_secure", Context.MODE_PRIVATE)
@@ -34,16 +34,16 @@ class SecureKeyStore(context: Context) {
         return gen.generateKey()
     }
 
-    fun save(apiKey: String) {
+    private fun savePref(prefKey: String, rawValue: String) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
-        val ct = cipher.doFinal(apiKey.trim().toByteArray(Charsets.UTF_8))
+        val ct = cipher.doFinal(rawValue.trim().toByteArray(Charsets.UTF_8))
         val packed = b64(cipher.iv) + ":" + b64(ct)
-        prefs.edit().putString(PREF, packed).apply()
+        prefs.edit().putString(prefKey, packed).apply()
     }
 
-    fun load(): String? {
-        val packed = prefs.getString(PREF, null) ?: return null
+    private fun loadPref(prefKey: String): String? {
+        val packed = prefs.getString(prefKey, null) ?: return null
         return try {
             val (iv, ct) = packed.split(":").map { Base64.decode(it, Base64.NO_WRAP) }
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -54,13 +54,23 @@ class SecureKeyStore(context: Context) {
         }
     }
 
+    // Gemini primary API key
+    fun save(apiKey: String) = savePref(PREF, apiKey)
+    fun load(): String? = loadPref(PREF)
     fun clear() = prefs.edit().remove(PREF).apply()
     fun hasKey(): Boolean = load() != null
+
+    // Optional Groq free backup API key (auto-fallback on Gemini 503/429)
+    fun saveGroq(apiKey: String) = savePref(PREF_GROQ, apiKey)
+    fun loadGroq(): String? = loadPref(PREF_GROQ)
+    fun clearGroq() = prefs.edit().remove(PREF_GROQ).apply()
+    fun hasGroqKey(): Boolean = loadGroq() != null
 
     private fun b64(b: ByteArray) = Base64.encodeToString(b, Base64.NO_WRAP)
 
     private companion object {
         const val ALIAS = "eva_gemini_key_v1"
         const val PREF = "gemini_key_enc"
+        const val PREF_GROQ = "groq_key_enc"
     }
 }

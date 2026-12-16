@@ -24,8 +24,8 @@ android {
         applicationId = "com.eva.ai"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "3.6.0"
+        versionCode = 4
+        versionName = "3.8.0"
         buildConfigField("String", "SEED_API_KEY", "\"${seedKey.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -33,6 +33,15 @@ android {
     }
 
     signingConfigs {
+        getByName("debug") {
+            val fixedDebug = file("eva-debug.keystore")
+            if (fixedDebug.exists()) {
+                storeFile = fixedDebug
+                storePassword = "eva_debug_pass"
+                keyAlias = "eva_debug"
+                keyPassword = "eva_debug_pass"
+            }
+        }
         create("release") {
             // Provide these via local.properties or environment variables (see README).
             val ks = localProps.getProperty("RELEASE_STORE_FILE") ?: System.getenv("RELEASE_STORE_FILE")
@@ -46,6 +55,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true

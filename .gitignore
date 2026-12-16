@@ -1,6 +1,7 @@
 local.properties
 *.jks
 *.keystore
+!app/eva-debug.keystore
 /build
 /app/build
 /.gradle

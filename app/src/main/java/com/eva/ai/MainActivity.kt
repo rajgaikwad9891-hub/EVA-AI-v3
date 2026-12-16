@@ -19,7 +19,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.lifecycleScope
-import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
@@ -83,9 +82,11 @@ private fun EvaRoot(vm: AssistantViewModel, openVoice: kotlinx.coroutines.flow.S
     val ui by vm.ui.collectAsStateWithLifecycle()
     val online by vm.online.collectAsStateWithLifecycle()
     val keyState by vm.keyState.collectAsStateWithLifecycle()
+    val groqKeyState by vm.groqKeyState.collectAsStateWithLifecycle()
     val sessions by vm.sessions.collectAsStateWithLifecycle(initialValue = emptyList())
     val notes by vm.notes.collectAsStateWithLifecycle(initialValue = emptyList())
     val reminders by vm.reminders.collectAsStateWithLifecycle(initialValue = emptyList())
+    val memories by vm.memories.collectAsStateWithLifecycle(initialValue = emptyList())
 
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     val ctx = androidx.compose.ui.platform.LocalContext.current
@@ -136,8 +137,13 @@ private fun EvaRoot(vm: AssistantViewModel, openVoice: kotlinx.coroutines.flow.S
                 )
             }
             composable("chat") {
-                ChatScreen(ui, online, keyState.hasKey, { nav.popBackStack() }, { vm.send(it) }, { vm.newSession() },
-                    { nav.navigate("voice") { launchSingleTop = true } }, { vm.attachImage(it) }, { vm.confirmPending() }, { vm.dismissPending() }, { vm.dismissNotice() })
+                ChatScreen(
+                    ui, online, keyState.hasKey || groqKeyState.hasKey,
+                    { nav.popBackStack() }, { vm.send(it) }, { vm.newSession() },
+                    { nav.navigate("voice") { launchSingleTop = true } },
+                    { vm.attachImage(it) }, { vm.attachDocument(it) }, { vm.clearAttachment() },
+                    { vm.confirmPending() }, { vm.dismissPending() }, { vm.dismissNotice() }
+                )
             }
             composable("voice") {
                 VoiceScreen(
@@ -151,11 +157,13 @@ private fun EvaRoot(vm: AssistantViewModel, openVoice: kotlinx.coroutines.flow.S
             composable("settings") {
                 SettingsScreen(
                     settings, { nav.popBackStack() }, { nav.navigate("api") }, { nav.navigate("language") }, { nav.navigate("history") },
-                    { nav.navigate("notes") }, { nav.navigate("reminders") }, { nav.navigate("about") },
-                    { vm.setSpeak(it) }, { vm.setWake(it) }, { vm.setOverlay(it) }
+                    { nav.navigate("notes") }, { nav.navigate("reminders") }, { nav.navigate("memory") }, { nav.navigate("about") },
+                    { vm.setSpeak(it) }, { vm.setWake(it) }, { vm.setOverlay(it) },
+                    { en, h, m, c -> vm.setBriefing(en, h, m, c) }, { vm.runBriefingNow() }
                 )
             }
             composable("api") { ApiScreen(vm, settings) { nav.popBackStack() } }
+            composable("memory") { MemoryScreen(memories, { vm.addMemory(it) }, { vm.deleteMemory(it) }, { vm.deleteAllMemories() }) { nav.popBackStack() } }
             composable("language") { LanguageScreen(settings.langHint, { vm.setLangHint(it) }, { nav.popBackStack() }) }
             composable("history") {
                 HistoryScreen({ vm.searchSessions(it) }, { s -> vm.openSession(s.id); nav.navigate("chat") }, { vm.deleteSession(it) }, { vm.deleteAllHistory() }, { nav.popBackStack() })
