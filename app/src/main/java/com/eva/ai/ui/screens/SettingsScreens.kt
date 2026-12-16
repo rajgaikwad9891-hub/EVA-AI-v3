@@ -4,7 +4,6 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -33,6 +32,9 @@ import com.eva.ai.service.WakeWordService
 import com.eva.ai.ui.components.*
 import com.eva.ai.ui.theme.EvaColors
 import com.eva.ai.vm.AssistantViewModel
+import com.eva.ai.voice.VoskModelManager
+import com.eva.ai.voice.VoskModelState
+import kotlinx.coroutines.launch
 
 @Composable
 private fun Row2(icon: ImageVector, title: String, sub: String? = null, onClick: (() -> Unit)? = null, trailing: @Composable () -> Unit = {}) {
@@ -56,6 +58,10 @@ fun SettingsScreen(
     onSpeak: (Boolean) -> Unit, onWake: (Boolean) -> Unit, onOverlay: (Boolean) -> Unit
 ) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val voskState by VoskModelManager.state.collectAsState()
+    LaunchedEffect(Unit) { VoskModelManager.refresh(ctx) }
+
     var wakeNote by remember { mutableStateOf<String?>(null) }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) { onWake(true); WakeWordService.start(ctx) } else wakeNote = "Microphone permission is required for Hey EVA."
@@ -73,7 +79,7 @@ fun SettingsScreen(
                 Row2(Icons.Rounded.Key, "API Configuration", "Gemini key, model, connection test", onApi)
                 Row2(Icons.Rounded.Translate, "Language", "Automatic detection (optional recognition hint)", onLang)
                 Row2(Icons.Rounded.RecordVoiceOver, "Speak replies aloud", "Text-to-speech in the detected language") { Switch(s.speakReplies, onSpeak) }
-                Row2(Icons.Rounded.Hearing, "“Hey EVA” wake word", "Foreground service · uses the microphone and more battery") {
+                Row2(Icons.Rounded.Hearing, "“Hey EVA” wake word", "Foreground service · uses offline Vosk + AEC when installed") {
                     Switch(s.wakeWord, { on ->
                         if (!on) { onWake(false); WakeWordService.stop(ctx) }
                         else if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) { onWake(true); WakeWordService.start(ctx) }
@@ -81,8 +87,41 @@ fun SettingsScreen(
                     })
                 }
                 wakeNote?.let { Text(it, color = Color(0xFFFFB4C8), style = MaterialTheme.typography.bodySmall) }
+
+                // Offline Vosk + Hardware AEC model manager
+                val voskSub = when (val st = voskState) {
+                    is VoskModelState.Ready -> "Installed · 100% offline, zero-beep + Hardware AEC"
+                    is VoskModelState.Downloading -> "Downloading Indian-English model… ${st.percent}%"
+                    is VoskModelState.Extracting -> "Extracting offline model…"
+                    is VoskModelState.Error -> "Error: ${st.message}"
+                    VoskModelState.Missing -> "Download ~36 MB model for silent offline “Hey EVA” + AEC"
+                }
+                Row2(Icons.Rounded.GraphicEq, "Offline Wake Engine (Vosk + AEC)", voskSub) {
+                    when (voskState) {
+                        is VoskModelState.Ready -> TextButton(onClick = { scope.launch { VoskModelManager.deleteModel(ctx) } }) {
+                            Text("Remove", color = Color(0xFFFF8A80))
+                        }
+                        is VoskModelState.Downloading, is VoskModelState.Extracting -> CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.dp,
+                            color = Color(0xFF40C4FF)
+                        )
+                        is VoskModelState.Missing, is VoskModelState.Error -> TextButton(onClick = { scope.launch { VoskModelManager.downloadAndInstall(ctx) } }) {
+                            Text("Download", color = Color(0xFF40C4FF))
+                        }
+                    }
+                }
+                if (voskState is VoskModelState.Downloading) {
+                    val pct = (voskState as VoskModelState.Downloading).percent
+                    LinearProgressIndicator(
+                        progress = { (pct / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                        color = Color(0xFF40C4FF)
+                    )
+                }
+
                 Text(
-                    "Hey EVA keeps listening only while the notification “EVA is listening” is visible. It is started from inside the app and may stop if your phone's battery optimisation kills it.",
+                    "Hey EVA keeps listening while the notification “EVA is listening” is visible. With the Vosk model installed, wake-word detection runs offline with hardware echo cancellation and no recognizer beeps.",
                     color = EvaColors.TextFaint, style = MaterialTheme.typography.bodySmall
                 )
                 Row2(Icons.Rounded.Layers, "Floating EVA orb", "Draggable orb over other apps · tap to talk · shows Ready, Listening, Thinking, Speaking, Pay Guard") {
@@ -221,10 +260,10 @@ fun AboutScreen(onBack: () -> Unit) {
             Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 GlowMicOrb(Modifier.fillMaxWidth(0.5f).aspectRatio(1f))
                 Text("EVA AI Personal Assistant", style = MaterialTheme.typography.headlineMedium, color = Color.White)
-                Text("Version 1.0.0", color = EvaColors.TextDim)
+                Text("Version 3.6.0", color = EvaColors.TextDim)
                 Text(
-                    "Powered by Google Gemini. Voice via Android speech recognition and text-to-speech. Weather: Open-Meteo. Currency: Frankfurter (ECB). News: Google News RSS.\n\n" +
-                        "Privacy: chats, notes and reminders stay on this phone. Text you send to EVA goes to Google's Gemini API to get a reply; microphone audio is processed by your device's speech service. The microphone is used only when you tap it, while the Voice screen is open, or while the visible “Hey EVA” notification is on.",
+                    "Powered by Google Gemini, optional Local LLM, and offline Vosk + Hardware AEC wake-word engine. Weather: Open-Meteo. Currency: Frankfurter (ECB). News: Google News RSS.\n\n" +
+                        "Privacy: chats, notes and reminders stay on this phone. Text you send to EVA goes to Google's Gemini API to get a reply; wake-word audio runs 100% on-device when Vosk is installed.",
                     color = EvaColors.TextDim, style = MaterialTheme.typography.bodyMedium
                 )
             }

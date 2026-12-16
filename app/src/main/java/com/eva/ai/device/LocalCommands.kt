@@ -5,8 +5,9 @@ import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 
 /**
- * Tiny offline command parser used when there is no internet or no API key.
- * It deliberately covers only simple English/Hinglish phrases; everything else needs Gemini (online).
+ * Offline & fast local command parser (English, Hindi, Hinglish, Russian + basic Indic/Spanish time/date).
+ * Phone control commands (numbers grid, tap number, scroll, swipe, back, home) execute instantaneously on-device
+ * without waiting for a cloud LLM.
  */
 object LocalCommands {
     private val I = RegexOption.IGNORE_CASE
@@ -33,6 +34,127 @@ object LocalCommands {
 
     fun isSilenceCall(raw: String): Boolean = silenceCmd.matches(raw.trim().lowercase().trimEnd('।', '.', '!', '?', ' '))
 
+    // --- number-grid overlay ("show numbers" / "hide numbers" / "tap 5" / "paanch dabao" / "нажми 3") ---
+    private val showNumbersCmd = Regex(
+        "^(?:please\\s+)?(?:show\\s+(?:the\\s+)?numbers?|show\\s+grid|number\\s+grid|number\\s+overlay|numbers?\\s+dikha(?:o|\\s*do)|numbers?\\s+laga(?:o|\\s*do))$" +
+            "|^(?:नंबर|नंबर्स|नम्बर)\\s+(?:दिखाओ|दिखा\\s*दो|दिखाइए|लगाओ|लगा\\s*दो)$" +
+            "|^(?:покажи|показать)\\s+номера$|^номера$",
+        I
+    )
+    private val hideNumbersCmd = Regex(
+        "^(?:please\\s+)?(?:hide|clear|close|remove)\\s+(?:the\\s+)?numbers?$|" +
+            "^numbers?\\s+(?:hata(?:o|\\s*do)|band\\s+kar(?:o|\\s*do)|chhupa(?:o|\\s*do))$|" +
+            "^(?:नंबर|नंबर्स|नम्बर)\\s+(?:हटाओ|हटा\\s*दो|बंद\\s+करो|छुपाओ)$|" +
+            "^(?:скрой|скрыть|убери|убрать)\\s+номера$",
+        I
+    )
+    private val tapNumPrefix = Regex(
+        "^(?:please\\s+)?(?:tap|click|press|select|open|hit|choose|दबाओ|दबा\\s*दो|टैप|क्लिक|нажми|нажать|выбери)\\s+(?:on\\s+)?(?:number\\s+|no\\.?\\s+|नंबर\\s+|номер\\s+)?(.+)$",
+        I
+    )
+    private val tapNumSuffix = Regex(
+        "^(?:number\\s+|नंबर\\s+|номер\\s+)?(.+?)\\s+(?:dabao|daba\\s*do|tap\\s*karo|click\\s*karo|press\\s*karo|दबाओ|दबा\\s*दो|टैप\\s*करो|क्लिक\\s*करो)$",
+        I
+    )
+    private val bareNumberCmd = Regex("^(?:number|no\\.?|नंबर|номер)\\s+(.+)$", I)
+
+    private val numberWords = mapOf(
+        // English
+        "one" to 1, "two" to 2, "three" to 3, "four" to 4, "five" to 5,
+        "six" to 6, "seven" to 7, "eight" to 8, "nine" to 9, "ten" to 10,
+        "eleven" to 11, "twelve" to 12, "thirteen" to 13, "fourteen" to 14, "fifteen" to 15,
+        "sixteen" to 16, "seventeen" to 17, "eighteen" to 18, "nineteen" to 19, "twenty" to 20,
+        // Hinglish
+        "ek" to 1, "do" to 2, "teen" to 3, "char" to 4, "chaar" to 4, "panch" to 5, "paanch" to 5,
+        "chhe" to 6, "che" to 6, "chhah" to 6, "saat" to 7, "sat" to 7, "aath" to 8, "ath" to 8,
+        "nau" to 9, "das" to 10, "gyarah" to 11, "barah" to 12, "terah" to 13, "chaudah" to 14,
+        "pandrah" to 15, "solah" to 16, "satrah" to 17, "atharah" to 18, "unnis" to 19, "bees" to 20,
+        // Devanagari Hindi
+        "एक" to 1, "दो" to 2, "तीन" to 3, "चार" to 4, "पांच" to 5, "पाँच" to 5,
+        "छह" to 6, "छे" to 6, "सात" to 7, "आठ" to 8, "नौ" to 9, "दस" to 10,
+        "ग्यारह" to 11, "बारह" to 12, "तेरह" to 13, "चौदह" to 14, "पंद्रह" to 15,
+        "सोलह" to 16, "सत्रह" to 17, "अठारह" to 18, "उन्नीस" to 19, "बीस" to 20,
+        // Russian
+        "один" to 1, "одна" to 1, "два" to 2, "две" to 2, "три" to 3, "четыре" to 4, "пять" to 5,
+        "шесть" to 6, "семь" to 7, "восемь" to 8, "девять" to 9, "десять" to 10,
+        "одиннадцать" to 11, "двенадцать" to 12, "тринадцать" to 13, "четырнадцать" to 14, "пятнадцать" to 15
+    )
+
+    private fun parseSpokenNumber(rawToken: String): Int? {
+        val cleaned = asciiDigits(rawToken.trim().lowercase().trimEnd('।', '.', '!', '?', ' '))
+            .removePrefix("#")
+            .trim()
+        cleaned.toIntOrNull()?.takeIf { it in 1..40 }?.let { return it }
+        return numberWords[cleaned]
+    }
+
+    private fun parseTapNumber(clean: String): Int? {
+        tapNumPrefix.find(clean)?.let { parseSpokenNumber(it.groupValues[1])?.let { n -> return n } }
+        tapNumSuffix.find(clean)?.let { parseSpokenNumber(it.groupValues[1])?.let { n -> return n } }
+        bareNumberCmd.find(clean)?.let { parseSpokenNumber(it.groupValues[1])?.let { n -> return n } }
+        return null
+    }
+
+    // --- stop listening & voice confirmation (for risky cards / pending actions) ---
+    private val stopListeningCmd = Regex(
+        "^(?:please\\s+)?(?:stop\\s+listening|pause\\s+listening|quiet|be\\s+quiet|go\\s+to\\s+sleep|" +
+            "sunna\\s+band(?:\\s+kar(?:o|\\s*do))?|chup\\s+raho|bas\\s+karo|" +
+            "सुनना\\s+बंद(?:\\s+(?:करो|कर\\s*दो|कीजिए))?|चुप\\s+रहो|बस\\s+करो|" +
+            "перестань\\s+слушать|хватит\\s+слушать|стоп)$",
+        I
+    )
+    private val confirmYesCmd = Regex(
+        "^(?:yes|yeah|yep|allow|confirm|ok|okay|do\\s+it|proceed|haan|ha|han|kar\\s+do|karo|theek\\s+hai|" +
+            "हाँ|हां|कर\\s*दो|ठीक\\s*है|अनुमति|да|подтвердить|разрешить)$",
+        I
+    )
+    private val confirmNoCmd = Regex(
+        "^(?:no|nope|cancel|stop|abort|dismiss|don'?t|nahi|nahin|mat\\s+karo|ruko|band\\s+karo|" +
+            "नहीं|नही|मत\\s*करो|रुको|रद्द|कैंसल|нет|отмена|отменить|стоп)$",
+        I
+    )
+
+    fun isStopListening(raw: String): Boolean =
+        stopListeningCmd.matches(raw.trim().lowercase().trimEnd('।', '.', '!', '?', ' '))
+
+    /** true = confirm, false = cancel, null = neither. Only checked when a confirmation is pending. */
+    fun voiceConfirmation(raw: String): Boolean? {
+        val clean = raw.trim().lowercase().trimEnd('।', '.', '!', '?', ' ')
+        return when {
+            confirmNoCmd.matches(clean) -> false
+            confirmYesCmd.matches(clean) -> true
+            else -> null
+        }
+    }
+
+    // --- hands-free mode ---
+    private val handsFreeWord = Regex("hands?[\\s-]*free|हैंड्स\\s*फ्री|свободные\\s+руки", I)
+
+    fun handsFreeMode(raw: String): Boolean? {
+        val t = raw.trim()
+        if (typeCmd.matches(t)) return null
+        if (t.split(Regex("\\s+")).size > 7 || !handsFreeWord.containsMatchIn(t)) return null
+        val on = carOnWord.containsMatchIn(t)
+        val off = carOffWord.containsMatchIn(t)
+        return when {
+            on && !off -> true
+            off && !on -> false
+            else -> null
+        }
+    }
+
+    fun handsFreeReply(raw: String, on: Boolean): Pair<String, String> {
+        val cyrillic = Regex("[\\u0400-\\u04FF]").containsMatchIn(raw)
+        val devanagari = Regex("[\\u0900-\\u097F]").containsMatchIn(raw)
+        val hinglish = Regex("\\b(?:chalu|chaalu|shuru|band|bandh|karo|kar do)\\b", I).containsMatchIn(raw)
+        return when {
+            cyrillic -> (if (on) "Режим свободных рук включён. Я продолжаю слушать команды." else "Режим свободных рук выключен.") to "ru-RU"
+            devanagari -> (if (on) "हैंड्स-फ्री मोड चालू है। आप लगातार कमांड बोल सकते हैं।" else "हैंड्स-फ्री मोड बंद।") to "hi-IN"
+            hinglish -> (if (on) "Hands-free mode chalu hai. Aap lagatar commands bol sakte ho." else "Hands-free mode band.") to "hi-IN"
+            else -> (if (on) "Hands-free mode on. I'll keep listening for your next command." else "Hands-free mode off.") to "en-US"
+        }
+    }
+
     // --- web (raw text so URLs/queries keep their case) ---
     private val ytOpen = Regex("^(?:open\\s+youtube(?:\\s+app)?|youtube(?:\\s+(?:kholo|open))?)$", I)
     private val ytSuffix = Regex("^(?:search|find|play)\\s+(.+?)\\s+on\\s+youtube$", I)
@@ -45,8 +167,8 @@ object LocalCommands {
     // --- phone control (accessibility) ---
     private val scrollEn = Regex("^(?:please\\s+)?(?:scroll|page)\\s+(down|up)\\b.*$")
     private val scrollHi = Regex("^(neeche|niche|upar|ooper)\\s+scroll(?:\\s+kar(?:o)?)?$")
-    private val backCmd = Regex("^(?:go\\s+)?back(?:\\s+please)?$|^(?:peeche|wapas)\\s+jao$")
-    private val homeCmd = Regex("^(?:go\\s+(?:to\\s+)?)?home(?:\\s+screen)?$|^home\\s+jao$")
+    private val backCmd = Regex("^(?:go\\s+)?back(?:\\s+please)?$|^(?:peeche|wapas)\\s+jao$|^назад$")
+    private val homeCmd = Regex("^(?:go\\s+(?:to\\s+)?)?home(?:\\s+screen)?$|^home\\s+jao$|^домой$")
     private val recentsCmd = Regex("^(?:show\\s+|open\\s+)?(?:recent\\s+apps|recents|app\\s+switcher)$")
     private val readCmd = Regex("^(?:read|tell\\s+me\\s+what'?s\\s+on)\\s+(?:the\\s+|my\\s+)?screen(?:\\s+aloud)?$|^screen\\s+(?:padho|read\\s+karo)$")
     private val tapCmd = Regex("^(?:tap|click|press)(?:\\s+on)?\\s+(.+)$", I)
@@ -159,11 +281,17 @@ object LocalCommands {
     fun parse(rawInput: String): EvaAction? {
         val r = rawInput.trim()
         val t = r.lowercase()
+        val clean = t.trimEnd('।', '.', '!', '?', ' ')
         fun act(type: String, vararg kv: Pair<String, Any>) = EvaAction(type, JSONObject().put("type", type).also { o -> kv.forEach { o.put(it.first, it.second) } })
 
         // Dictation first: words being typed must never run as a command ("type call cut ho gaya").
         typeCmd.find(r)?.let { return act("ui_type", "text" to it.groupValues[1].trim()) }
         if (isSilenceCall(r)) return act("silence_call")
+
+        // Number-grid overlay commands (checked early so "tap 5" / "paanch dabao" beats generic tap).
+        if (showNumbersCmd.matches(clean)) return act("ui_numbers_show")
+        if (hideNumbersCmd.matches(clean)) return act("ui_numbers_hide")
+        parseTapNumber(clean)?.let { n -> return act("ui_tap_number", "number" to n) }
 
         // Incoming call pickup / reject (checked first so "answer the call" never reaches the generic rules).
         if (callWord.containsMatchIn(t) || t.startsWith("hang up")) {
@@ -173,7 +301,7 @@ object LocalCommands {
         callEn.find(r)?.let { m -> return act("call", "number" to m.groupValues[1].trim()) }
         callHi.find(r)?.let { m -> return act("call", "number" to m.groupValues[1].trim()) }
         // Devanagari Hindi phone commands (यूट्यूब खोलो, नीचे स्क्रॉल, वापस जाओ ...).
-        val hi = t.trimEnd('।', '.', '!', '?', ' ')
+        val hi = clean
         if (hiYoutube.matches(hi)) return act("youtube")
         if (hiWhatsapp.matches(hi)) return act("open_app", "name" to "whatsapp")
         if (hiSettings.matches(hi)) return act("open_settings", "page" to "main")
@@ -217,23 +345,23 @@ object LocalCommands {
         }
         parseCalc(t)?.let { return act("calc", "expr" to it) }
         (memPrefix.find(r) ?: memSuffix.find(r) ?: memEn.find(r))?.let {
-            val hi = Regex("[\\u0900-\\u097F]").containsMatchIn(r)
-            return act("note", "title" to (if (hi) "याद" else "Memory"), "body" to it.groupValues[1].trim(), "todo" to false, "lang" to (if (hi) "hi" else "en"))
+            val isHi = Regex("[\\u0900-\\u097F]").containsMatchIn(r)
+            return act("note", "title" to (if (isHi) "याद" else "Memory"), "body" to it.groupValues[1].trim(), "todo" to false, "lang" to (if (isHi) "hi" else "en"))
         }
         if (weatherRx.containsMatchIn(t)) {
-            val hi = Regex("[\\u0900-\\u097F]").containsMatchIn(r)
+            val isHi = Regex("[\\u0900-\\u097F]").containsMatchIn(r)
             var city = (wxCityEn.find(r) ?: wxCityHi.find(r) ?: wxCityHi2.find(r))?.groupValues?.get(1).orEmpty()
             city = city.replace(wxLead, "").replace("?", " ").trim()
                 .split(Regex("\\s+")).filter { it.isNotEmpty() && it !in wxStopWords }.joinToString(" ")
-            return act("weather", "city" to city, "lang" to (if (hi) "hi" else "en"))
+            return act("weather", "city" to city, "lang" to (if (isHi) "hi" else "en"))
         }
         // Phone control.
-        scrollEn.find(t)?.let { return act("ui_scroll", "direction" to it.groupValues[1]) }
-        scrollHi.find(t)?.let { return act("ui_scroll", "direction" to if (it.groupValues[1].startsWith("n")) "down" else "up") }
-        if (backCmd.matches(t)) return act("ui_back")
-        if (homeCmd.matches(t)) return act("ui_home")
-        if (recentsCmd.matches(t)) return act("ui_recents")
-        if (readCmd.matches(t)) return act("ui_read")
+        scrollEn.find(clean)?.let { return act("ui_scroll", "direction" to it.groupValues[1]) }
+        scrollHi.find(clean)?.let { return act("ui_scroll", "direction" to if (it.groupValues[1].startsWith("n")) "down" else "up") }
+        if (backCmd.matches(clean)) return act("ui_back")
+        if (homeCmd.matches(clean)) return act("ui_home")
+        if (recentsCmd.matches(clean)) return act("ui_recents")
+        if (readCmd.matches(clean)) return act("ui_read")
         tapCmd.find(r)?.let { return act("ui_tap", "text" to it.groupValues[1].trim()) }
 
         return when {
@@ -256,11 +384,30 @@ object LocalCommands {
         }
     }
 
-    // ------------------------------------------------------------------ 2-step chaining
+    // ------------------------------------------------------------------ 2-step chaining & fast local routing
     // "open whatsapp and then scroll down", "battery batao uske baad network", "बैटरी फिर नेटवर्क"
     private val chainSep = Regex("\\s+(?:and\\s+then|then|and|uske\\s+baad|uske\\s+bad|फिर|उसके\\s+बाद|और\\s+फिर)\\s+", I)
     /** Free-text actions are never split: the text after "and" is probably part of the message, not a new command. */
     private val chainFreeText = setOf("note", "whatsapp_send", "reminder", "ui_type")
+
+    /** Instant on-device phone-control actions that should run at 0 ms even when online (no cloud LLM round-trip). */
+    private val fastLocalTypes = setOf(
+        "ui_numbers_show", "ui_numbers_hide", "ui_tap_number",
+        "ui_scroll", "ui_swipe", "ui_back", "ui_home", "ui_recents", "ui_read", "ui_tap",
+        "answer_call", "reject_call", "silence_call"
+    )
+
+    /**
+     * Returns an instant on-device action chain when [raw] is a short, unambiguous hands-free phone command
+     * (such as "show numbers", "tap 5", "scroll down", "go back"), so EVA executes it immediately without
+     * spending cloud API latency.
+     */
+    fun parseFastPhoneControl(raw: String): List<EvaAction>? {
+        val r = raw.trim()
+        if (r.isEmpty() || r.split(Regex("\\s+")).size > 7) return null
+        val chain = parseAll(r) ?: return null
+        return if (chain.all { it.type in fastLocalTypes }) chain else null
+    }
 
     /**
      * Splits [raw] at "and" / "then" / "and then" / "uske baad" / "फिर" into exactly two offline commands, but only
@@ -293,8 +440,8 @@ object LocalCommands {
 
     // ------------------------------------------------------------------ car mode
     private val carWord = Regex("car\\s*mode|कार\\s*मोड", I)
-    private val carOnWord = Regex("\\b(?:on|enable|enabled|start|activate|chalu|chaalu|shuru)\\b|चालू|शुरू|ऑन", I)
-    private val carOffWord = Regex("\\b(?:off|disable|disabled|stop|deactivate|exit|band|bandh)\\b|बंद|ऑफ", I)
+    private val carOnWord = Regex("\\b(?:on|enable|enabled|start|activate|chalu|chaalu|shuru)\\b|चालू|शुरू|ऑन|включи|включить", I)
+    private val carOffWord = Regex("\\b(?:off|disable|disabled|stop|deactivate|exit|band|bandh)\\b|बंद|ऑफ|выключи|выключить", I)
 
     /** true = "car mode on", false = "car mode off", null = not a car-mode command. */
     fun carMode(raw: String): Boolean? {

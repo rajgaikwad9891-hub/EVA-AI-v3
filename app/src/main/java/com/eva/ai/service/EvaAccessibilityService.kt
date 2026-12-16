@@ -3,6 +3,7 @@ package com.eva.ai.service
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
@@ -17,22 +18,33 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
 
 data class A11yResult(val ok: Boolean, val message: String)
+
+/** Structured snapshot of the live screen used by the multi-step [com.eva.ai.device.ScreenAgent]. */
+data class ScreenSnapshot(
+    val packageName: String,
+    val targets: List<NumberTarget>,
+    val visibleText: String
+)
 
 /**
  * Optional phone-control helper (enable it in Settings → Accessibility → EVA AI).
  *
  * What it does, only on the user's request: scroll, swipe left/right, Back/Home/Recents, tap a button by its label,
- * type into a text box, read the visible text, and finish a WhatsApp message by pressing Send.
+ * show a numbered overlay over clickable elements ("show numbers" / "tap 5"), capture a structured screen snapshot
+ * for the multi-step Screen Agent, type into a text box, read the visible text, and finish a WhatsApp message.
  *
  * SAFETY: on every window change (and, throttled, on content changes) the current screen is checked. If it looks
  * like a payment / UPI / net-banking / card / PIN screen, the service enters a "paused" state: scrolling, swiping,
- * tapping, typing, reading and the WhatsApp helper all refuse to run, and the pause lifts automatically once the user leaves that
- * screen. Back / Home / Recents stay available so the user can always get out. Password fields are never read.
- * The service never types into password fields and never taps anything that looks like a pay / transfer button.
+ * tapping, typing, reading, number-grid, screen-agent and WhatsApp helper all refuse to run, and the pause lifts
+ * automatically once the user leaves that screen. Back / Home / Recents stay available so the user can always get out.
+ * Password fields are never read or typed into, ads and payment buttons are never tapped, and risky buttons (Send,
+ * Call, Delete, Book, etc.) pause on a confirmation card until the user taps Allow or says "yes".
  */
 class EvaAccessibilityService : AccessibilityService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -41,7 +53,16 @@ class EvaAccessibilityService : AccessibilityService() {
     private var lastWindowClass: String? = null
     private var lastCheck = 0L
 
+    private var overlay: ScreenNumberOverlay? = null
+    @Volatile private var numberedTargets: List<NumberTarget> = emptyList()
+    @Volatile private var pendingRiskyTarget: NumberTarget? = null
+
     val isPaused: Boolean get() = pauseReason != null
+    val hasPendingRisky: Boolean get() = pendingRiskyTarget != null
+    val hasNumbersShown: Boolean get() = numberedTargets.isNotEmpty()
+
+    private fun overlayController(): ScreenNumberOverlay =
+        overlay ?: ScreenNumberOverlay(this).also { overlay = it }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -52,6 +73,8 @@ class EvaAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onDestroy() {
+        clearOverlaysInternal()
+        overlay = null
         if (instance === this) { instance = null; pausedState.value = false }
         scope.cancel()
         super.onDestroy()
@@ -59,13 +82,29 @@ class EvaAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
         e ?: return
-        if (e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) lastWindowClass = e.className?.toString()
-        else if (e.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) return
+        val isWindowChange = e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        if (isWindowChange) {
+            val newCls = e.className?.toString()
+            val pkg = e.packageName?.toString().orEmpty()
+            lastWindowClass = newCls
+            // Clear stale number badges / risky prompt when switching apps or screens (ignore EVA's own transitions).
+            if (pkg !in SELF_PACKAGES && (numberedTargets.isNotEmpty() || pendingRiskyTarget != null)) {
+                clearOverlaysInternal()
+            }
+        } else if (e.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            return
+        }
         val now = SystemClock.elapsedRealtime()
         // Window changes are always checked; content churn is throttled.
-        if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && now - lastCheck < 500) return
+        if (!isWindowChange && now - lastCheck < 500) return
         lastCheck = now
         evaluateSafety(e.packageName?.toString())
+    }
+
+    private fun clearOverlaysInternal() {
+        numberedTargets = emptyList()
+        pendingRiskyTarget = null
+        overlay?.dismissAll()
     }
 
     // ------------------------------------------------------------------ safety
@@ -78,8 +117,11 @@ class EvaAccessibilityService : AccessibilityService() {
         val was = pauseReason
         pauseReason = reason
         pausedState.value = reason != null
-        if (reason != null && was == null) {
-            Toast.makeText(this, "EVA paused: this looks like $reason.", Toast.LENGTH_SHORT).show()
+        if (reason != null) {
+            clearOverlaysInternal()
+            if (was == null) {
+                Toast.makeText(this, "EVA paused: this looks like $reason.", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -146,17 +188,238 @@ class EvaAccessibilityService : AccessibilityService() {
 
     // ------------------------------------------------------------------ global actions (allowed even when paused)
 
-    fun back() = global(GLOBAL_ACTION_BACK, "Went back.")
-    fun home() = global(GLOBAL_ACTION_HOME, "Went to the home screen.")
-    fun recents() = global(GLOBAL_ACTION_RECENTS, "Opened recent apps.")
+    fun back(): A11yResult {
+        clearOverlaysInternal()
+        return global(GLOBAL_ACTION_BACK, "Went back.")
+    }
+
+    fun home(): A11yResult {
+        clearOverlaysInternal()
+        return global(GLOBAL_ACTION_HOME, "Went to the home screen.")
+    }
+
+    fun recents(): A11yResult {
+        clearOverlaysInternal()
+        return global(GLOBAL_ACTION_RECENTS, "Opened recent apps.")
+    }
 
     private fun global(action: Int, ok: String) =
         if (performGlobalAction(action)) A11yResult(true, ok) else A11yResult(false, "Android didn't allow that action.")
+
+    // ------------------------------------------------------------------ number-grid overlay & screen agent snapshot
+
+    private fun collectNumberTargets(root: AccessibilityNodeInfo): List<NumberTarget> {
+        val metrics = resources.displayMetrics
+        val screenW = metrics.widthPixels
+        val screenH = metrics.heightPixels
+        val minSize = (16 * metrics.density).toInt()
+        val dedupeDist = (26 * metrics.density).toInt()
+
+        val raw = ArrayList<Triple<Rect, String, Boolean>>()
+        var seen = 0
+        val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
+        while (queue.isNotEmpty() && seen < MAX_NODES) {
+            val n = queue.removeFirst(); seen++
+            if (n.isPassword || !n.isVisibleToUser) continue
+            val clickable = n.isEnabled && (n.isClickable || AccessibilityAction.ACTION_CLICK in n.actionList)
+            if (clickable) {
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                val validBounds = r.width() >= minSize && r.height() >= minSize &&
+                    r.right > 0 && r.bottom > 0 && r.left < screenW && r.top < screenH &&
+                    !(r.width() >= (screenW * 0.92f).toInt() && r.height() >= (screenH * 0.85f).toInt())
+                if (validBounds) {
+                    val label = extractNodeLabel(n)
+                    val lower = label.lowercase()
+                    val viewId = n.viewIdResourceName.orEmpty().lowercase()
+                    val isAd = AD_HINTS.any { lower.contains(it) || viewId.contains(it) }
+                    val isPay = PAY_BUTTON.containsMatchIn(lower)
+                    if (!isAd && !isPay) {
+                        val duplicate = raw.any { (prev, _, _) ->
+                            abs(prev.centerX() - r.centerX()) < dedupeDist &&
+                                abs(prev.centerY() - r.centerY()) < dedupeDist
+                        }
+                        if (!duplicate) {
+                            val risky = RISKY_BUTTON.containsMatchIn(lower)
+                            raw.add(Triple(r, label, risky))
+                        }
+                    }
+                }
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+        }
+
+        val rowBand = (36 * metrics.density).toInt().coerceAtLeast(1)
+        return raw.sortedWith(compareBy<Triple<Rect, String, Boolean>> { it.first.top / rowBand }.thenBy { it.first.left })
+            .take(MAX_NUMBER_TARGETS)
+            .mapIndexed { idx, (rect, label, risky) -> NumberTarget(idx + 1, rect, label, risky) }
+    }
+
+    /** Captures live interactive elements + safe visible text for [com.eva.ai.device.ScreenAgent] without showing badges. */
+    suspend fun captureScreenSnapshot(): ScreenSnapshot? = withContext(Dispatchers.Main) {
+        if (blockedNow() != null) return@withContext null
+        val root = rootInActiveWindow ?: return@withContext null
+        val pkg = root.packageName?.toString().orEmpty()
+        val targets = collectNumberTargets(root)
+        val out = LinkedHashSet<String>()
+        var seen = 0
+        val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
+        while (queue.isNotEmpty() && seen < MAX_NODES) {
+            val n = queue.removeFirst(); seen++
+            if (n.isPassword) continue
+            if (n.isVisibleToUser) {
+                (n.text ?: n.contentDescription)?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+        }
+        numberedTargets = targets
+        ScreenSnapshot(pkg, targets, out.joinToString(" | ").take(700))
+    }
+
+    suspend fun showNumbers(): A11yResult = withContext(Dispatchers.Main) {
+        blockedNow()?.let { return@withContext it }
+        val root = rootInActiveWindow ?: return@withContext A11yResult(false, "I can't see the current screen.")
+        val sorted = collectNumberTargets(root)
+        if (sorted.isEmpty()) {
+            clearOverlaysInternal()
+            return@withContext A11yResult(false, "I didn't find clickable buttons on this screen.")
+        }
+        pendingRiskyTarget = null
+        numberedTargets = sorted
+        overlayController().showNumbers(sorted)
+        A11yResult(true, "Showing ${sorted.size} numbers. Say \"tap\" and a number.")
+    }
+
+    suspend fun hideNumbers(): A11yResult = withContext(Dispatchers.Main) {
+        val had = numberedTargets.isNotEmpty() || pendingRiskyTarget != null
+        clearOverlaysInternal()
+        if (had) A11yResult(true, "Cleared the numbers.")
+        else A11yResult(true, "Numbers are already hidden.")
+    }
+
+    suspend fun tapNumber(number: Int, confirmed: Boolean = false): A11yResult = withContext(Dispatchers.Main) {
+        blockedNow()?.let { clearOverlaysInternal(); return@withContext it }
+        val list = numberedTargets
+        if (list.isEmpty()) {
+            return@withContext A11yResult(false, "No numbers are shown right now. Say \"show numbers\" first.")
+        }
+        val target = list.firstOrNull { it.index == number }
+            ?: return@withContext A11yResult(false, "I only see numbers 1 to ${list.size}.")
+
+        if (PAY_BUTTON.containsMatchIn(target.label.lowercase())) {
+            clearOverlaysInternal()
+            return@withContext A11yResult(false, "I won't tap payment or transfer buttons. Please do that yourself.")
+        }
+
+        if (target.isRisky && !confirmed) {
+            pendingRiskyTarget = target
+            val desc = target.label.ifBlank { "button #$number" }.take(60)
+            overlayController().showRiskyConfirm(
+                title = "Confirm risky action",
+                detail = "Number $number is \"$desc\". Tap Allow or say \"yes\" to continue, or \"cancel\" to stop.",
+                onAllow = {
+                    scope.launch {
+                        val res = tapNumber(number, confirmed = true)
+                        Toast.makeText(this@EvaAccessibilityService, res.message, Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onCancel = {
+                    pendingRiskyTarget = null
+                }
+            )
+            return@withContext A11yResult(
+                true,
+                "Number $number looks like a risky action (\"$desc\"). Tap Allow on the card or say \"yes\" to confirm, or \"cancel\" to stop."
+            )
+        }
+
+        clearOverlaysInternal()
+        val clicked = performClickAtTarget(target)
+        val pretty = target.label.take(40).ifBlank { "number $number" }
+        if (clicked) A11yResult(true, "Tapped $pretty.")
+        else A11yResult(false, "Couldn't tap number $number. Try \"show numbers\" again.")
+    }
+
+    /** Confirms a pending risky numbered tap by voice ("yes" / "haan"). Returns null if nothing was pending. */
+    suspend fun confirmPendingRisky(): A11yResult? = withContext(Dispatchers.Main) {
+        val target = pendingRiskyTarget ?: return@withContext null
+        pendingRiskyTarget = null
+        overlayController().hideRiskyConfirm()
+        blockedNow()?.let { clearOverlaysInternal(); return@withContext it }
+        clearOverlaysInternal()
+        val clicked = performClickAtTarget(target)
+        val pretty = target.label.take(40).ifBlank { "number ${target.index}" }
+        if (clicked) A11yResult(true, "Confirmed and tapped $pretty.")
+        else A11yResult(false, "Couldn't tap $pretty.")
+    }
+
+    /** Cancels a pending risky numbered tap by voice ("cancel" / "nahi"). */
+    fun cancelPendingRisky(): Boolean {
+        if (pendingRiskyTarget == null) return false
+        pendingRiskyTarget = null
+        overlay?.hideRiskyConfirm()
+        return true
+    }
+
+    private suspend fun performClickAtTarget(target: NumberTarget): Boolean {
+        val root = rootInActiveWindow
+        if (root != null) {
+            val match = findNodeMatchingBounds(root, target.bounds)
+            if (match != null && !match.isPassword && clickNodeOrAncestor(match)) return true
+        }
+        return dispatchTapGesture(target.bounds.centerX().toFloat(), target.bounds.centerY().toFloat())
+    }
+
+    private fun findNodeMatchingBounds(root: AccessibilityNodeInfo, target: Rect): AccessibilityNodeInfo? {
+        val r = Rect()
+        var seen = 0
+        val queue = ArrayDeque<AccessibilityNodeInfo>().apply { add(root) }
+        while (queue.isNotEmpty() && seen < MAX_NODES) {
+            val n = queue.removeFirst(); seen++
+            if (n.isPassword || !n.isVisibleToUser) continue
+            if (n.isClickable && n.isEnabled) {
+                n.getBoundsInScreen(r)
+                if (abs(r.centerX() - target.centerX()) <= 20 && abs(r.centerY() - target.centerY()) <= 20) {
+                    return n
+                }
+            }
+            for (i in 0 until n.childCount) n.getChild(i)?.let { queue.add(it) }
+        }
+        return null
+    }
+
+    private suspend fun dispatchTapGesture(x: Float, y: Float): Boolean {
+        val path = Path().apply { moveTo(x, y) }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, TAP_MS))
+            .build()
+        val finished = CompletableDeferred<Boolean>()
+        val accepted = dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
+            override fun onCompleted(g: GestureDescription?) { finished.complete(true) }
+            override fun onCancelled(g: GestureDescription?) { finished.complete(false) }
+        }, null)
+        return accepted && withTimeoutOrNull(1_500L) { finished.await() } == true
+    }
+
+    private fun extractNodeLabel(node: AccessibilityNodeInfo): String {
+        val direct = (node.text ?: node.contentDescription)?.toString()?.trim().orEmpty()
+        if (direct.isNotEmpty()) return direct
+        // Many icon/card containers hold their text in an immediate child.
+        val parts = ArrayList<String>(2)
+        for (i in 0 until node.childCount.coerceAtMost(4)) {
+            val c = node.getChild(i) ?: continue
+            if (c.isPassword) continue
+            val t = (c.text ?: c.contentDescription)?.toString()?.trim().orEmpty()
+            if (t.isNotEmpty()) parts.add(t)
+        }
+        return parts.joinToString(" ").trim()
+    }
 
     // ------------------------------------------------------------------ screen interaction (paused on sensitive screens)
 
     fun scroll(down: Boolean): A11yResult {
         blockedNow()?.let { return it }
+        clearOverlaysInternal()
         val root = rootInActiveWindow ?: return A11yResult(false, "I can't see the current screen.")
         val target = findScrollable(root) ?: return A11yResult(false, "Nothing scrollable on this screen.")
         val actions = target.actionList
@@ -176,6 +439,7 @@ class EvaAccessibilityService : AccessibilityService() {
         // A gesture is blind, so never send one unless the screen could be checked first.
         if (rootInActiveWindow == null) return@withContext A11yResult(false, "I can't see the current screen.")
         blockedNow()?.let { return@withContext it }
+        clearOverlaysInternal()
         val metrics = resources.displayMetrics
         val y = metrics.heightPixels * 0.5f
         // Staying within 25%..75% avoids the system back-gesture edges and the floating orb.
@@ -371,9 +635,11 @@ class EvaAccessibilityService : AccessibilityService() {
         private val SELF_PACKAGES = setOf("com.eva.ai", "com.termux")
 
         private const val MAX_NODES = 600
+        private const val MAX_NUMBER_TARGETS = 40
         private const val MAX_READ_CHARS = 1_800
         private const val WHATSAPP_TIMEOUT_MS = 20_000L
         private const val SWIPE_MS = 250L
+        private const val TAP_MS = 60L
 
         private val PAYMENT_PACKAGES = setOf(
             "com.google.android.apps.nbu.paisa.user", "com.phonepe.app", "net.one97.paytm", "in.org.npci.upiapp",
@@ -393,6 +659,11 @@ class EvaAccessibilityService : AccessibilityService() {
             "swipe to pay", "slide to pay"
         )
         private val STRONG_REGEX = listOf(Regex("\\botp\\b"), Regex("\\bcvv\\b"), Regex("\\bmpin\\b"), Regex("\\bupi\\b"))
-        private val PAY_BUTTON = Regex("\\b(pay|payment|transfer|send money|confirm payment|place order|buy now)\\b")
+        private val PAY_BUTTON = Regex("\\b(pay|payment|transfer|send money|confirm payment|place order|buy now|checkout)\\b")
+        private val AD_HINTS = listOf("sponsored", "advertisement", "ad_badge", "ad_cta", "adchoice", "promoted")
+        private val RISKY_BUTTON = Regex(
+            "\\b(send|call|dial|delete|remove|erase|clear all|book|confirm|submit|order|uninstall|reset|format|block|report|logout|sign out)\\b|" +
+                "भेजें|भेजो|कॉल|डिलीट|हटाएं|हटाओ|बुक|ऑर्डर|पुष्टि|отправить|позвонить|удалить|забронировать|подтвердить"
+        )
     }
 }

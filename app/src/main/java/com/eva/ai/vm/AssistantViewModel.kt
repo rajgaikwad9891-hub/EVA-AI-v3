@@ -12,6 +12,7 @@ import com.eva.ai.device.*
 import com.eva.ai.evaApp
 import com.eva.ai.net.GeminiException
 import com.eva.ai.net.LocalLlmException
+import com.eva.ai.service.EvaAccessibilityService
 import com.eva.ai.service.EvaNotificationListener
 import com.eva.ai.service.OverlayBus
 import com.eva.ai.net.Turn
@@ -46,7 +47,9 @@ data class AssistantUi(
     val pending: PendingAction? = null,
     val lastReply: String = "",
     /** Voice "car mode on/off": short spoken replies and automatic re-listening after each reply. */
-    val carMode: Boolean = false
+    val carMode: Boolean = false,
+    /** Continuous hands-free command loop ("hands-free on/off"): keeps listening across commands without repeating "Hey EVA". */
+    val handsFree: Boolean = false
 )
 
 class AssistantViewModel(app: Application) : AndroidViewModel(app) {
@@ -78,6 +81,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     private var pendingImage: String? = null
     private var nextId = 1L
     private var carMode = false
+    private var handsFree = false
 
     data class LocalStatus(val text: String, val ok: Boolean?, val testing: Boolean = false)
     private val _localStatus = MutableStateFlow<LocalStatus?>(null)
@@ -99,23 +103,23 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     // ---------- sessions ----------
     fun newSession() {
         stopEverything()
-        _ui.value = AssistantUi()
+        _ui.value = AssistantUi(carMode = carMode, handsFree = handsFree)
     }
 
     fun openSession(id: Long) = viewModelScope.launch {
         stopEverything()
         val s = dao.session(id) ?: return@launch
         val msgs = dao.messages(id).map { UiMessage(it.id, it.role, it.text, it.live) }
-        _ui.value = AssistantUi(sessionId = id, title = s.title, messages = msgs)
+        _ui.value = AssistantUi(sessionId = id, title = s.title, messages = msgs, carMode = carMode, handsFree = handsFree)
     }
 
     fun deleteSession(id: Long) = viewModelScope.launch {
         dao.deleteMessages(id); dao.deleteSession(id)
-        if (_ui.value.sessionId == id) _ui.value = AssistantUi()
+        if (_ui.value.sessionId == id) _ui.value = AssistantUi(carMode = carMode, handsFree = handsFree)
     }
 
     fun deleteAllHistory() = viewModelScope.launch {
-        dao.deleteAllMessages(); dao.deleteAllSessions(); _ui.value = AssistantUi()
+        dao.deleteAllMessages(); dao.deleteAllSessions(); _ui.value = AssistantUi(carMode = carMode, handsFree = handsFree)
     }
 
     fun searchSessions(q: String) = if (q.isBlank()) dao.sessions() else dao.searchSessions(q.trim())
@@ -155,7 +159,56 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         addMessage(sid, "user", text, hasImage = image != null)
         _ui.update { it.copy(busy = true, notice = null, voice = if (spoken) VoiceState.Thinking else it.voice) }
 
-        // "car mode on/off" works with every engine, online or offline.
+        // 1. Voice confirmation ("yes" / "cancel") for an active risky-action overlay card.
+        val a11y = EvaAccessibilityService.instance
+        if (a11y != null && a11y.hasPendingRisky) {
+            LocalCommands.voiceConfirmation(text)?.let { confirmed ->
+                val msg = if (confirmed) {
+                    a11y.confirmPendingRisky()?.message ?: "No action was waiting."
+                } else {
+                    a11y.cancelPendingRisky()
+                    "Cancelled."
+                }
+                reply(sid, msg, null, spoken)
+                return
+            }
+        }
+
+        // 2. Voice confirmation ("yes" / "cancel") for an in-app pending action dialog.
+        if (_ui.value.pending != null) {
+            LocalCommands.voiceConfirmation(text)?.let { confirmed ->
+                val p = _ui.value.pending!!
+                _ui.update { it.copy(pending = null) }
+                if (confirmed) {
+                    runAction(sid, p.action, spoken)
+                    finishTurn(spoken)
+                } else {
+                    reply(sid, "Cancelled.", null, spoken)
+                }
+                return
+            }
+        }
+
+        // 3. "stop listening / sunna band karo" immediately halts continuous listening.
+        if (LocalCommands.isStopListening(text)) {
+            handsFree = false
+            conversation = false
+            _ui.update { it.copy(handsFree = false) }
+            stopListening()
+            reply(sid, "Stopped listening.", null, spoken = false)
+            return
+        }
+
+        // 4. "hands-free on/off" works with every engine, online or offline.
+        LocalCommands.handsFreeMode(text)?.let { on ->
+            handsFree = on
+            _ui.update { it.copy(handsFree = on) }
+            val (msg, lang) = LocalCommands.handsFreeReply(text, on)
+            reply(sid, msg, lang, spoken)
+            return
+        }
+
+        // 5. "car mode on/off" works with every engine, online or offline.
         LocalCommands.carMode(text)?.let { on ->
             carMode = on
             _ui.update { it.copy(carMode = on) }
@@ -164,9 +217,15 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
 
-        // A ringing phone can't wait for a model reply: silence it first, with every engine.
+        // 6. A ringing phone can't wait for a model reply: silence it first, with every engine.
         if (LocalCommands.isSilenceCall(text)) {
             runChain(sid, listOf(EvaAction("silence_call", JSONObject().put("type", "silence_call"))), spoken)
+            return
+        }
+
+        // 7. Instant on-device phone control (show numbers, tap 5, scroll, swipe, back, home) runs at 0 ms even when online.
+        LocalCommands.parseFastPhoneControl(text)?.let { fastChain ->
+            runChain(sid, fastChain, spoken)
             return
         }
 
@@ -180,7 +239,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
             val chain = LocalCommands.parseAll(text)
             if (chain != null) { runChain(sid, chain, spoken); return }
             if (!useLocal) {
-                reply(sid, "You're offline, so I can't reach Gemini. Offline I can: battery, network status, open apps/settings, notes, to-dos and simple reminders (e.g. \"remind me in 10 minutes to call mom\").", null, spoken)
+                reply(sid, "You're offline, so I can't reach Gemini. Offline I can: show numbers, tap by number, scroll, go back, battery, network status, open apps/settings, notes, to-dos and simple reminders.", null, spoken)
                 return
             }
         }
@@ -266,7 +325,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun reply(sid: Long, text: String, lang: String?, spoken: Boolean, isError: Boolean = false) {
         addMessage(sid, "model", text)
         _ui.update { it.copy(busy = false, lastReply = text, notice = if (isError) text else it.notice) }
-        if (spoken && (settings.value.speakReplies || carMode)) speak(text, lang) else finishTurn(spoken)
+        if (spoken && (settings.value.speakReplies || carMode || handsFree)) speak(text, lang) else finishTurn(spoken)
     }
 
     private suspend fun speak(text: String, lang: String?) {
@@ -275,10 +334,11 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         finishTurn(true)
     }
 
-    /** After TTS (or a silent reply) the mic re-opens in voice mode, and in car mode after any spoken turn. */
+    /** After TTS (or a silent reply) the mic re-opens in voice mode, car mode, or continuous hands-free mode. */
     private fun finishTurn(spoken: Boolean = false) {
         _ui.update { it.copy(voice = VoiceState.Idle, busy = false) }
-        if ((conversation || (carMode && spoken)) && _ui.value.pending == null) startListening()
+        val keepListening = conversation || ((carMode || handsFree) && spoken)
+        if (keepListening && _ui.value.pending == null) startListening()
     }
 
     // ---------- actions ----------
@@ -290,22 +350,33 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     fun dismissPending() { _ui.update { it.copy(pending = null, notice = "Cancelled.") } }
     fun dismissNotice() { _ui.update { it.copy(notice = null) } }
 
+    fun toggleHandsFree() {
+        handsFree = !handsFree
+        _ui.update { it.copy(handsFree = handsFree) }
+        if (handsFree && _ui.value.voice == VoiceState.Idle && !_ui.value.busy) {
+            retries = 0
+            startListening()
+        } else if (!handsFree && !conversation && !carMode) {
+            stopListening()
+        }
+    }
+
     private suspend fun runAction(sid: Long, a: EvaAction, spoken: Boolean) {
         val r = device.execute(a)
         addMessage(sid, "model", (if (r.isLive) "📡 Live data\n" else "") + r.text, live = r.isLive)
-        // Phone control may leave EVA behind another app, so screen text and failures have to be heard.
-        val mustHear = r.isLive || a.type == "ui_read" || (!r.ok && a.type.startsWith("ui_"))
-        if (spoken && mustHear && (settings.value.speakReplies || carMode)) {
+        // Phone control & Screen Agent may leave EVA behind another app, so results and failures have to be heard.
+        val mustHear = r.isLive || a.type == "ui_read" || a.type == "ui_agent" || (!r.ok && a.type.startsWith("ui_"))
+        if (spoken && mustHear && (settings.value.speakReplies || carMode || handsFree)) {
             // Close the mic first so EVA never takes its own voice (or text read off the screen) as a command.
             listenJob?.cancel()
             com.eva.ai.service.WakeBus.appUsingMic.value = false
-            speak(r.text, if (a.type == "ui_read") guessLang(r.text) else null)
+            speak(r.text, if (a.type == "ui_read" || a.type == "ui_agent") guessLang(r.text) else null)
         }
     }
 
     // ---------- voice ----------
     fun enterVoiceMode() { conversation = true }
-    fun leaveVoiceMode() { conversation = false; stopEverything() }
+    fun leaveVoiceMode() { conversation = false; if (!handsFree) stopEverything() }
 
     fun micTapped() {
         when (_ui.value.voice) {
@@ -335,7 +406,12 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
                     is SttEvent.Error -> {
                         com.eva.ai.service.WakeBus.appUsingMic.value = false
                         _ui.update { it.copy(level = 0f, partial = "") }
-                        if (ev.retryable && (conversation || carMode) && retries < (if (carMode) 6 else 2)) { retries++; startListening() }
+                        val maxRetries = when {
+                            handsFree -> 8
+                            carMode -> 6
+                            else -> 2
+                        }
+                        if (ev.retryable && (conversation || carMode || handsFree) && retries < maxRetries) { retries++; startListening() }
                         // Errors 6/7 (nothing was said) are quiet: go back to idle without an error notice.
                         else _ui.update { it.copy(voice = VoiceState.Idle, notice = if (ev.quiet) null else ev.message) }
                     }
@@ -420,9 +496,13 @@ DEVICE ACTIONS: When the user wants something done on the phone, answer briefly 
 {"type":"weather","city":"..."}  {"type":"currency","amount":100,"from":"USD","to":"INR"}  {"type":"news","topic":"optional"}
 {"type":"web_search","query":"...","engine":"google|youtube"}  {"type":"open_url","url":"example.com"}  {"type":"answer_call"}  {"type":"reject_call"}
 {"type":"ui_scroll","direction":"up|down"}  {"type":"ui_back"}  {"type":"ui_home"}  {"type":"ui_recents"}  {"type":"ui_tap","text":"button label"}  {"type":"ui_read"}
+{"type":"ui_numbers_show"}  {"type":"ui_numbers_hide"}  {"type":"ui_tap_number","number":3}
+{"type":"ui_agent","goal":"multi-step task to perform on screen"}
 {"type":"ui_swipe","direction":"left|right"}  {"type":"ui_type","text":"exact words to type"}  {"type":"silence_call"}
 {"type":"whatsapp_send","contact":"name or +91 number","message":"text"}
 For answer_call/reject_call act only when the user clearly asks to pick up / reject an incoming call. ui_* and whatsapp_send need EVA's accessibility access and are paused automatically on payment/UPI/bank screens; never use them to make payments or enter PINs/passwords.
+ui_numbers_show puts numbered badges on clickable items on screen; ui_tap_number taps one by number (risky buttons ask for confirmation first); ui_numbers_hide clears the badges.
+Use ui_agent for multi-step on-screen tasks that require inspecting and navigating an app (e.g. "open YouTube, search Arijit Singh, and play the first video" or "turn on dark mode in Settings"). Never use ui_agent for payments, banking, or passwords.
 ui_swipe: the direction is the way the finger moves. ui_type: only when the user asks you to type or reply with something; it replaces the text in the open box and does NOT send. To send, the user says "press send" ({"type":"ui_tap","text":"Send"}). Never use ui_type for passwords, PINs, OTPs or payment details. silence_call only quiets a call that is ringing; it does not answer, reject or mute an active call.
 For weather, currency and news ALWAYS use the action (never invent live data). Only one action per reply. If a phone number is missing for a call/SMS, ask for it instead of guessing.
 

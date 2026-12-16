@@ -144,7 +144,8 @@ private fun EvaRoot(vm: AssistantViewModel, openVoice: kotlinx.coroutines.flow.S
                     ui, online, settings.model, autoStart,
                     onEnter = { vm.enterVoiceMode() }, onLeave = { vm.leaveVoiceMode() }, onMic = { vm.micTapped() },
                     onSettings = { nav.navigate("settings") }, onChat = { nav.navigate("chat") }, onNewChat = { vm.newSession() },
-                    onClose = { nav.popBackStack() }, onConfirm = { vm.confirmPending() }, onCancelAction = { vm.dismissPending() }
+                    onClose = { nav.popBackStack() }, onConfirm = { vm.confirmPending() }, onCancelAction = { vm.dismissPending() },
+                    onToggleHandsFree = { vm.toggleHandsFree() }
                 )
             }
             composable("settings") {

@@ -24,9 +24,12 @@ android {
         applicationId = "com.eva.ai"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "3.6.0"
         buildConfigField("String", "SEED_API_KEY", "\"${seedKey.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     signingConfigs {
@@ -85,6 +88,10 @@ dependencies {
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // Offline wake-word & speech engine (16 KB page-size aligned for Android 15/16)
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
+    implementation("com.alphacephei:vosk-android:0.3.75@aar")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

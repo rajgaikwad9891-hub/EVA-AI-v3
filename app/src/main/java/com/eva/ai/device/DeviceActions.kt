@@ -79,6 +79,7 @@ class DeviceActions(private val ctx: Context) {
     }
 
     private val loc get() = ctx.evaApp().locator
+    private val screenAgent by lazy { ScreenAgent(ctx, this) }
 
     private fun launch(i: Intent): Boolean = try {
         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); ctx.startActivity(i); true
@@ -132,7 +133,9 @@ class DeviceActions(private val ctx: Context) {
             "answer_call" -> answerCall()
             "reject_call" -> rejectCall()
             "silence_call" -> silenceCall()
-            "ui_scroll", "ui_swipe", "ui_type", "ui_back", "ui_home", "ui_recents", "ui_tap", "ui_read" -> accessibility(a)
+            "ui_scroll", "ui_swipe", "ui_type", "ui_back", "ui_home", "ui_recents", "ui_tap", "ui_read",
+            "ui_numbers_show", "ui_numbers_hide", "ui_tap_number" -> accessibility(a)
+            "ui_agent" -> screenAgent.runGoal(g.optString("goal"))
             "whatsapp_send" -> whatsappSend(g.optString("contact"), g.optString("message"))
             "map" -> if (launch(Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=${Uri.encode(g.optString("query"))}"))))
                 ActionResult("Opened maps for \"${g.optString("query")}\".") else ActionResult("No maps app found.", ok = false)
@@ -455,7 +458,10 @@ class DeviceActions(private val ctx: Context) {
     private suspend fun accessibility(a: EvaAction): ActionResult {
         val svc = EvaAccessibilityService.instance ?: return a11yOff()
         // These are meant for the app underneath, but a voice command leaves EVA's own screen on top.
-        val forOtherApp = a.type in setOf("ui_scroll", "ui_swipe", "ui_type", "ui_tap", "ui_read")
+        val forOtherApp = a.type in setOf(
+            "ui_scroll", "ui_swipe", "ui_type", "ui_tap", "ui_read",
+            "ui_numbers_show", "ui_tap_number"
+        )
         if (forOtherApp && !svc.leaveEva())
             return ActionResult("I couldn't get my own screen out of the way. Switch to the other app and try again.", ok = false)
         val r = when (a.type) {
@@ -470,6 +476,9 @@ class DeviceActions(private val ctx: Context) {
             "ui_home" -> svc.home()
             "ui_recents" -> svc.recents()
             "ui_tap" -> svc.tap(a.args.optString("text"))
+            "ui_numbers_show" -> svc.showNumbers()
+            "ui_numbers_hide" -> svc.hideNumbers()
+            "ui_tap_number" -> svc.tapNumber(a.args.optInt("number", -1))
             else -> svc.readScreen()
         }
         return ActionResult(r.message, ok = r.ok)
