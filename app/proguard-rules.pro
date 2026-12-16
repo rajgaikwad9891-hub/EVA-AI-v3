@@ -1,0 +1,3 @@
+-keep class com.eva.ai.data.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

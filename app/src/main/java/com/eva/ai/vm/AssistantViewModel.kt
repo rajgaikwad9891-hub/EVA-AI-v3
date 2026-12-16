@@ -1,0 +1,443 @@
+package com.eva.ai.vm
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.util.Base64
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.eva.ai.data.*
+import com.eva.ai.device.*
+import com.eva.ai.evaApp
+import com.eva.ai.net.GeminiException
+import com.eva.ai.net.LocalLlmException
+import com.eva.ai.service.EvaNotificationListener
+import com.eva.ai.service.OverlayBus
+import com.eva.ai.net.Turn
+import com.eva.ai.voice.SttEngine
+import com.eva.ai.voice.SttEvent
+import com.eva.ai.voice.TtsEngine
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+
+enum class VoiceState { Idle, Listening, Thinking, Speaking }
+
+data class UiMessage(val id: Long, val role: String, val text: String, val live: Boolean = false, val hasImage: Boolean = false)
+data class PendingAction(val action: EvaAction, val label: String)
+
+data class AssistantUi(
+    val sessionId: Long = 0,
+    val title: String = "New chat",
+    val messages: List<UiMessage> = emptyList(),
+    val voice: VoiceState = VoiceState.Idle,
+    val partial: String = "",
+    val level: Float = 0f,
+    val busy: Boolean = false,
+    val notice: String? = null,
+    val pending: PendingAction? = null,
+    val lastReply: String = "",
+    /** Voice "car mode on/off": short spoken replies and automatic re-listening after each reply. */
+    val carMode: Boolean = false
+)
+
+class AssistantViewModel(app: Application) : AndroidViewModel(app) {
+    private val loc = app.evaApp().locator
+    private val dao = loc.db.dao()
+    private val device = DeviceActions(app)
+    private val stt = SttEngine(app)
+    private val tts = TtsEngine(app)
+
+    val settings = loc.settings.flow.stateIn(viewModelScope, SharingStarted.Eagerly, Settings())
+    /** False until DataStore has delivered the first real values (prevents a wrong start screen). */
+    val ready: StateFlow<Boolean> = loc.settings.flow.map { true }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    val online = loc.online
+    val sessions = dao.sessions()
+    val notes = dao.notes()
+    val reminders = dao.reminders()
+
+    private val _ui = MutableStateFlow(AssistantUi())
+    val ui: StateFlow<AssistantUi> = _ui
+
+    private val _keyState = MutableStateFlow(KeyState(loc.keys.hasKey()))
+    val keyState: StateFlow<KeyState> = _keyState
+    data class KeyState(val hasKey: Boolean, val status: String? = null, val ok: Boolean? = null, val testing: Boolean = false)
+
+    private var listenJob: Job? = null
+    private var sendJob: Job? = null
+    private var conversation = false
+    private var retries = 0
+    private var pendingImage: String? = null
+    private var nextId = 1L
+    private var carMode = false
+
+    data class LocalStatus(val text: String, val ok: Boolean?, val testing: Boolean = false)
+    private val _localStatus = MutableStateFlow<LocalStatus?>(null)
+    val localStatus: StateFlow<LocalStatus?> = _localStatus
+
+    init {
+        // Mirrors the voice state to the floating EVA orb (a separate service in the same process).
+        viewModelScope.launch { ui.map { it.voice }.distinctUntilChanged().collect { OverlayBus.voice.value = it } }
+        // Car mode: read an incoming notification aloud, but only while EVA is completely idle
+        // (not listening, thinking or speaking) and no confirmation is waiting.
+        viewModelScope.launch {
+            EvaNotificationListener.posted.collect { n ->
+                val u = _ui.value
+                if (carMode && u.voice == VoiceState.Idle && !u.busy && u.pending == null) speak("New notification. $n", guessLang(n))
+            }
+        }
+    }
+
+    // ---------- sessions ----------
+    fun newSession() {
+        stopEverything()
+        _ui.value = AssistantUi()
+    }
+
+    fun openSession(id: Long) = viewModelScope.launch {
+        stopEverything()
+        val s = dao.session(id) ?: return@launch
+        val msgs = dao.messages(id).map { UiMessage(it.id, it.role, it.text, it.live) }
+        _ui.value = AssistantUi(sessionId = id, title = s.title, messages = msgs)
+    }
+
+    fun deleteSession(id: Long) = viewModelScope.launch {
+        dao.deleteMessages(id); dao.deleteSession(id)
+        if (_ui.value.sessionId == id) _ui.value = AssistantUi()
+    }
+
+    fun deleteAllHistory() = viewModelScope.launch {
+        dao.deleteAllMessages(); dao.deleteAllSessions(); _ui.value = AssistantUi()
+    }
+
+    fun searchSessions(q: String) = if (q.isBlank()) dao.sessions() else dao.searchSessions(q.trim())
+
+    fun startWithPrompt(prompt: String, spoken: Boolean = false) { newSession(); send(prompt, spoken = spoken) }
+
+    // ---------- sending ----------
+    fun attachImage(uri: Uri) = viewModelScope.launch {
+        pendingImage = withContext(Dispatchers.IO) {
+            try {
+                val src = getApplication<Application>().contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return@withContext null
+                val scale = 1024f / maxOf(src.width, src.height).coerceAtLeast(1)
+                val bmp = if (scale < 1f) Bitmap.createScaledBitmap(src, (src.width * scale).toInt(), (src.height * scale).toInt(), true) else src
+                val out = ByteArrayOutputStream(); bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            } catch (e: Exception) { null }
+        }
+        _ui.update { it.copy(notice = if (pendingImage != null) "Image attached — now ask something about it." else "Couldn't read that image.") }
+    }
+
+    fun hasPendingImage() = pendingImage != null
+
+    fun send(text: String, spoken: Boolean = false) {
+        val t = text.trim()
+        if (t.isEmpty() && pendingImage == null) return
+        sendJob?.cancel()
+        sendJob = viewModelScope.launch { handle(t.ifEmpty { "Describe this image." }, spoken) }
+    }
+
+    private suspend fun handle(text: String, spoken: Boolean) {
+        val image = pendingImage; pendingImage = null
+        var sid = _ui.value.sessionId
+        if (sid == 0L) {
+            sid = dao.insertSession(SessionEntity(title = text.take(48), updatedAt = System.currentTimeMillis(), voice = spoken))
+            _ui.update { it.copy(sessionId = sid, title = text.take(48)) }
+        }
+        addMessage(sid, "user", text, hasImage = image != null)
+        _ui.update { it.copy(busy = true, notice = null, voice = if (spoken) VoiceState.Thinking else it.voice) }
+
+        // "car mode on/off" works with every engine, online or offline.
+        LocalCommands.carMode(text)?.let { on ->
+            carMode = on
+            _ui.update { it.copy(carMode = on) }
+            val (msg, lang) = LocalCommands.carModeReply(text, on)
+            reply(sid, msg, lang, spoken)
+            return
+        }
+
+        // A ringing phone can't wait for a model reply: silence it first, with every engine.
+        if (LocalCommands.isSilenceCall(text)) {
+            runChain(sid, listOf(EvaAction("silence_call", JSONObject().put("type", "silence_call"))), spoken)
+            return
+        }
+
+        val key = loc.keys.load()
+        val isOnline = loc.isOnlineNow()
+        val s = settings.value
+        // Local LLM is used when the user turned it on, or when there is no Gemini key at all.
+        val useLocal = key == null || s.localLlmEnabled
+        // Offline / no-key path: local commands first (single or 2-step chain). Never pretend Gemini is available.
+        if (!isOnline || key == null) {
+            val chain = LocalCommands.parseAll(text)
+            if (chain != null) { runChain(sid, chain, spoken); return }
+            if (!useLocal) {
+                reply(sid, "You're offline, so I can't reach Gemini. Offline I can: battery, network status, open apps/settings, notes, to-dos and simple reminders (e.g. \"remind me in 10 minutes to call mom\").", null, spoken)
+                return
+            }
+        }
+
+        val history = dao.messages(sid).filter { !it.live }.takeLast(24)
+        val turns = history.mapIndexed { i, m ->
+            Turn(m.role, m.text, if (m.role == "user" && i == history.lastIndex) image else null)
+        }
+        val sb = StringBuilder(); var grounded = false
+        val placeholder = nextId++
+        _ui.update { it.copy(messages = it.messages + UiMessage(placeholder, "model", "")) }
+        val source = if (key != null && !s.localLlmEnabled)
+            loc.gemini.stream(key, s.model, systemPrompt(), turns, s.grounding)
+        else
+            loc.localLlm.stream(s.localLlmEndpoint, s.localLlmModel, systemPrompt(local = true), turns)
+        var failure: String? = null
+        try {
+            source.collect { c ->
+                sb.append(c.text); if (c.grounded) grounded = true
+                val shown = display(sb.toString())
+                _ui.update { u -> u.copy(messages = u.messages.map { if (it.id == placeholder) it.copy(text = shown) else it }) }
+            }
+        } catch (e: GeminiException) {
+            failure = e.userMessage
+        } catch (e: LocalLlmException) {
+            failure = if (key == null) e.userMessage + "\n\nTip: you can also add a Gemini API key in Settings → API Configuration." else e.userMessage
+        }
+        _ui.update { u -> u.copy(messages = u.messages.filterNot { it.id == placeholder }) }
+        if (failure != null) { reply(sid, failure, null, spoken, isError = true); return }
+        val full = sb.toString()
+        // Small local models sometimes forget the tag: fall back to the script of the reply so TTS still matches.
+        val lang = Regex("\\[\\[LANG:([A-Za-z-]+)]]").find(full)?.groupValues?.get(1)
+            ?: if (useLocal) guessLang(display(full)) else null
+        var shown = display(full)
+        if (grounded) shown += "\n\n🌐 Used live Google Search results."
+        val action = EvaAction.parse(full)
+        reply(sid, shown, lang, spoken)
+        if (action != null) {
+            if (action.needsConfirmation) _ui.update { it.copy(pending = PendingAction(action, action.describe())) }
+            else runAction(sid, action, spoken)
+        }
+    }
+
+    private fun display(raw: String): String =
+        raw.replace(Regex("(?s)<think>.*?(?:</think>|\\z)"), "")   // reasoning models (deepseek-r1, qwen3 ...) may emit this
+            .replace(Regex("\\[\\[LANG:[^\\]]*]]"), "").substringBefore("[[ACTION").trim()
+
+    private fun guessLang(t: String): String? = when {
+        Regex("[\\u0400-\\u04FF]").containsMatchIn(t) -> "ru-RU"
+        Regex("[\\u0A00-\\u0A7F]").containsMatchIn(t) -> "pa-IN"
+        Regex("[\\u0A80-\\u0AFF]").containsMatchIn(t) -> "gu-IN"
+        Regex("[\\u0900-\\u097F]").containsMatchIn(t) -> "hi-IN"
+        else -> null
+    }
+
+    /** 2-step offline chain: run each step in order, giving a launched app a moment to come to the front. */
+    private suspend fun runChain(sid: Long, actions: List<EvaAction>, spoken: Boolean) {
+        val texts = mutableListOf<String>(); var lang: String? = null
+        for ((i, a) in actions.withIndex()) {
+            if (i > 0 && actions[i - 1].type in LAUNCH_TYPES) delay(1500)
+            val r = device.execute(a)
+            texts += r.text
+            if (lang == null) lang = r.lang
+            if (!r.ok) break   // never run step 2 after step 1 failed
+        }
+        reply(sid, texts.joinToString(" "), lang, spoken)
+    }
+
+    /** Car mode: speak at most two short sentences, no markdown or links. */
+    private fun forSpeech(text: String): String {
+        if (!carMode) return text
+        val t = text.replace(Regex("[*_#`]"), "").replace(Regex("https?://\\S+"), "").trim()
+        val short = Regex("(?<=[.!?।])\\s+").split(t).take(2).joinToString(" ")
+        return if (short.length > 220) short.take(220).substringBeforeLast(' ') else short
+    }
+
+    private suspend fun addMessage(sid: Long, role: String, text: String, live: Boolean = false, hasImage: Boolean = false) {
+        val id = dao.insertMessage(MessageEntity(sessionId = sid, role = role, text = text, live = live, ts = System.currentTimeMillis()))
+        dao.touchSession(sid, _ui.value.title, System.currentTimeMillis())
+        _ui.update { it.copy(messages = it.messages + UiMessage(id, role, text, live, hasImage)) }
+    }
+
+    private suspend fun reply(sid: Long, text: String, lang: String?, spoken: Boolean, isError: Boolean = false) {
+        addMessage(sid, "model", text)
+        _ui.update { it.copy(busy = false, lastReply = text, notice = if (isError) text else it.notice) }
+        if (spoken && (settings.value.speakReplies || carMode)) speak(text, lang) else finishTurn(spoken)
+    }
+
+    private suspend fun speak(text: String, lang: String?) {
+        _ui.update { it.copy(voice = VoiceState.Speaking) }
+        tts.speak(forSpeech(text), lang)?.let { w -> _ui.update { it.copy(notice = w) } }
+        finishTurn(true)
+    }
+
+    /** After TTS (or a silent reply) the mic re-opens in voice mode, and in car mode after any spoken turn. */
+    private fun finishTurn(spoken: Boolean = false) {
+        _ui.update { it.copy(voice = VoiceState.Idle, busy = false) }
+        if ((conversation || (carMode && spoken)) && _ui.value.pending == null) startListening()
+    }
+
+    // ---------- actions ----------
+    fun confirmPending() {
+        val p = _ui.value.pending ?: return
+        _ui.update { it.copy(pending = null) }
+        viewModelScope.launch { runAction(_ui.value.sessionId, p.action, false) }
+    }
+    fun dismissPending() { _ui.update { it.copy(pending = null, notice = "Cancelled.") } }
+    fun dismissNotice() { _ui.update { it.copy(notice = null) } }
+
+    private suspend fun runAction(sid: Long, a: EvaAction, spoken: Boolean) {
+        val r = device.execute(a)
+        addMessage(sid, "model", (if (r.isLive) "📡 Live data\n" else "") + r.text, live = r.isLive)
+        // Phone control may leave EVA behind another app, so screen text and failures have to be heard.
+        val mustHear = r.isLive || a.type == "ui_read" || (!r.ok && a.type.startsWith("ui_"))
+        if (spoken && mustHear && (settings.value.speakReplies || carMode)) {
+            // Close the mic first so EVA never takes its own voice (or text read off the screen) as a command.
+            listenJob?.cancel()
+            com.eva.ai.service.WakeBus.appUsingMic.value = false
+            speak(r.text, if (a.type == "ui_read") guessLang(r.text) else null)
+        }
+    }
+
+    // ---------- voice ----------
+    fun enterVoiceMode() { conversation = true }
+    fun leaveVoiceMode() { conversation = false; stopEverything() }
+
+    fun micTapped() {
+        when (_ui.value.voice) {
+            VoiceState.Listening -> stopListening()
+            VoiceState.Speaking -> { tts.stop(); sendJob?.cancel(); _ui.update { it.copy(voice = VoiceState.Idle) }; startListening() }
+            VoiceState.Thinking -> { sendJob?.cancel(); _ui.update { it.copy(voice = VoiceState.Idle, busy = false) } }
+            VoiceState.Idle -> { retries = 0; startListening() }
+        }
+    }
+
+    fun startListening() {
+        if (!stt.available) { _ui.update { it.copy(notice = "Speech recognition isn't available on this device.") }; return }
+        listenJob?.cancel()
+        com.eva.ai.service.WakeBus.appUsingMic.value = true
+        _ui.update { it.copy(voice = VoiceState.Listening, partial = "", notice = null) }
+        listenJob = viewModelScope.launch {
+            stt.listen(settings.value.langHint, preferOffline = !loc.isOnlineNow()).collect { ev ->
+                when (ev) {
+                    is SttEvent.Level -> _ui.update { it.copy(level = ev.value) }
+                    is SttEvent.Partial -> _ui.update { it.copy(partial = ev.text) }
+                    is SttEvent.Final -> {
+                        retries = 0
+                        com.eva.ai.service.WakeBus.appUsingMic.value = false
+                        _ui.update { it.copy(partial = "", level = 0f) }
+                        send(ev.text, spoken = true)
+                    }
+                    is SttEvent.Error -> {
+                        com.eva.ai.service.WakeBus.appUsingMic.value = false
+                        _ui.update { it.copy(level = 0f, partial = "") }
+                        if (ev.retryable && (conversation || carMode) && retries < (if (carMode) 6 else 2)) { retries++; startListening() }
+                        // Errors 6/7 (nothing was said) are quiet: go back to idle without an error notice.
+                        else _ui.update { it.copy(voice = VoiceState.Idle, notice = if (ev.quiet) null else ev.message) }
+                    }
+                }
+            }
+        }
+    }
+
+    fun stopListening() {
+        listenJob?.cancel()
+        com.eva.ai.service.WakeBus.appUsingMic.value = false
+        _ui.update { it.copy(voice = VoiceState.Idle, partial = "", level = 0f) }
+    }
+
+    private fun stopEverything() {
+        listenJob?.cancel(); sendJob?.cancel(); tts.stop()
+        com.eva.ai.service.WakeBus.appUsingMic.value = false
+        _ui.update { it.copy(voice = VoiceState.Idle, partial = "", level = 0f, busy = false) }
+    }
+
+    // ---------- API key ----------
+    fun saveKey(k: String) {
+        if (k.isBlank()) { _keyState.value = KeyState(loc.keys.hasKey(), "Enter a key first.", false); return }
+        loc.keys.save(k); _keyState.value = KeyState(true, "Key saved securely on this device.", true)
+    }
+    fun removeKey() { loc.keys.clear(); _keyState.value = KeyState(false, "Key removed.", null) }
+    fun testKey() = viewModelScope.launch {
+        val k = loc.keys.load() ?: run { _keyState.value = KeyState(false, "No key saved yet.", false); return@launch }
+        _keyState.value = KeyState(true, "Testing…", null, testing = true)
+        _keyState.value = try {
+            KeyState(true, loc.gemini.test(k, settings.value.model), true)
+        } catch (e: GeminiException) { KeyState(true, e.userMessage, false) }
+    }
+    fun maskedKey(): String = loc.keys.load()?.let { if (it.length > 8) it.take(4) + "••••••••" + it.takeLast(4) else "••••••••" } ?: ""
+
+    // ---------- settings / productivity ----------
+    fun setModel(v: String) = viewModelScope.launch { loc.settings.setModel(v) }
+    fun setProfile(n: String) = viewModelScope.launch { loc.settings.setProfile(n) }
+    fun setLangHint(v: String) = viewModelScope.launch { loc.settings.setLangHint(v) }
+    fun setGrounding(v: Boolean) = viewModelScope.launch { loc.settings.setGrounding(v) }
+    fun setWake(v: Boolean) = viewModelScope.launch { loc.settings.setWake(v) }
+    fun setSpeak(v: Boolean) = viewModelScope.launch { loc.settings.setSpeak(v) }
+    fun setOverlay(v: Boolean) = viewModelScope.launch { loc.settings.setOverlay(v) }
+    fun setLocalLlmEnabled(v: Boolean) = viewModelScope.launch { loc.settings.setLocalLlmEnabled(v) }
+    fun saveLocalLlm(endpoint: String, model: String) = viewModelScope.launch {
+        loc.settings.setLocalLlm(endpoint, model)
+        _localStatus.value = LocalStatus("Saved.", null)
+    }
+    fun testLocalLlm(endpoint: String, model: String) = viewModelScope.launch {
+        _localStatus.value = LocalStatus("Testing…", null, testing = true)
+        _localStatus.value = try {
+            LocalStatus(loc.localLlm.test(endpoint, model), true)
+        } catch (e: LocalLlmException) { LocalStatus(e.userMessage, false) }
+    }
+
+    fun saveNote(n: NoteEntity) = viewModelScope.launch { dao.upsertNote(n.copy(updatedAt = System.currentTimeMillis())) }
+    fun deleteNote(id: Long) = viewModelScope.launch { dao.deleteNote(id) }
+    fun addReminder(text: String, at: Long) = viewModelScope.launch {
+        val id = dao.insertReminder(ReminderEntity(text = text, triggerAt = at))
+        ReminderWorker.schedule(getApplication(), id, text, at)
+    }
+    fun deleteReminder(id: Long) = viewModelScope.launch {
+        ReminderWorker.cancel(getApplication(), id); dao.deleteReminder(id)
+    }
+
+    private fun systemPrompt(local: Boolean = false): String {
+        val now = ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE, yyyy-MM-dd'T'HH:mm xxx"))
+        val name = settings.value.userName.ifBlank { "the user" }
+        val base = """
+You are EVA, a JARVIS-like personal assistant running inside an Android app. The user is $name. Current local time: $now.
+
+LANGUAGE: CRITICAL: ALWAYS reply strictly in the EXACT same language and script the user used (Russian -> Russian, Marathi -> Marathi, Punjabi -> Punjabi, Spanish -> Spanish, Gujarati -> Gujarati, Hindi -> Hindi, English -> English). NEVER switch to another language unless the user explicitly asks to translate. Always set the matching [[LANG:xx-XX]] tag so TTS speaks in that exact language. If the user writes Hinglish (Hindi in Roman letters), reply in Hinglish. If the user switches language in a new message, follow the new message. Never ask which language to use.
+
+FORMAT: The very first line of every reply must be exactly [[LANG:<BCP-47 tag>]] for the language you reply in (e.g. [[LANG:mr-IN]], [[LANG:hi-IN]], [[LANG:pa-IN]], [[LANG:gu-IN]], [[LANG:en-US]], [[LANG:ru-RU]], [[LANG:es-ES]]; for Hinglish use hi-IN). Then the reply. Keep replies short and natural when the user spoke by voice; use plain text, no markdown tables.
+
+DEVICE ACTIONS: When the user wants something done on the phone, answer briefly (say you are preparing/opening it — never claim it already succeeded), then add one final line: [[ACTION:{json}]] using one of:
+{"type":"open_app","name":"WhatsApp"}  {"type":"open_settings","page":"wifi|bluetooth|display|sound|battery|apps|location|notifications|main"}
+{"type":"call","number":"+91..."}  {"type":"sms","number":"+91...","body":"text"}  {"type":"alarm","hour":7,"minute":30,"label":""}
+{"type":"reminder","text":"...","at":"YYYY-MM-DDTHH:mm"}  {"type":"event","title":"...","start":"YYYY-MM-DDTHH:mm","end":"YYYY-MM-DDTHH:mm","location":""}
+{"type":"web","query":"..."} or {"type":"web","url":"..."}  {"type":"map","query":"..."}  {"type":"navigate","destination":"..."}  {"type":"share","text":"..."}
+{"type":"battery"}  {"type":"network"}  {"type":"notifications"}  {"type":"note","title":"...","body":"...","todo":false}
+{"type":"weather","city":"..."}  {"type":"currency","amount":100,"from":"USD","to":"INR"}  {"type":"news","topic":"optional"}
+{"type":"web_search","query":"...","engine":"google|youtube"}  {"type":"open_url","url":"example.com"}  {"type":"answer_call"}  {"type":"reject_call"}
+{"type":"ui_scroll","direction":"up|down"}  {"type":"ui_back"}  {"type":"ui_home"}  {"type":"ui_recents"}  {"type":"ui_tap","text":"button label"}  {"type":"ui_read"}
+{"type":"ui_swipe","direction":"left|right"}  {"type":"ui_type","text":"exact words to type"}  {"type":"silence_call"}
+{"type":"whatsapp_send","contact":"name or +91 number","message":"text"}
+For answer_call/reject_call act only when the user clearly asks to pick up / reject an incoming call. ui_* and whatsapp_send need EVA's accessibility access and are paused automatically on payment/UPI/bank screens; never use them to make payments or enter PINs/passwords.
+ui_swipe: the direction is the way the finger moves. ui_type: only when the user asks you to type or reply with something; it replaces the text in the open box and does NOT send. To send, the user says "press send" ({"type":"ui_tap","text":"Send"}). Never use ui_type for passwords, PINs, OTPs or payment details. silence_call only quiets a call that is ringing; it does not answer, reject or mute an active call.
+For weather, currency and news ALWAYS use the action (never invent live data). Only one action per reply. If a phone number is missing for a call/SMS, ask for it instead of guessing.
+
+HONESTY: You cannot see real-time information unless it comes from an action or search result; say so when unsure. Do not claim to have performed device actions.
+""".trimIndent()
+        val extra = buildString {
+            if (local) append("\n\nREMINDER (most important): the very first line of your reply MUST be exactly [[LANG:xx-XX]] for the language the user wrote in, and the whole reply MUST be strictly in that same language and script. Never switch language. Do not print <think> tags or your reasoning.")
+            if (carMode) append("\n\nCAR MODE IS ON: the user is driving. Reply in at most two short sentences (about 25 words), no lists, no markdown, no links, and never ask them to look at or touch the screen. Keep the exact-same-language rule and the [[LANG:xx-XX]] first line.")
+        }
+        return base + extra
+    }
+
+    override fun onCleared() { OverlayBus.voice.value = VoiceState.Idle; tts.shutdown(); super.onCleared() }
+
+    private companion object {
+        val LAUNCH_TYPES = setOf("open_app", "youtube", "web_search", "open_url", "open_settings", "web", "map", "navigate")
+    }
+}

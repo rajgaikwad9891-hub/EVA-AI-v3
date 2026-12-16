@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="eva_a11y_description">Lets EVA AI scroll, swipe, go back/home, tap buttons, type into text boxes, read the screen aloud and press Send when you ask. EVA pauses automatically on payment, UPI and banking screens and never types into password or PIN fields.</string>
+</resources>
