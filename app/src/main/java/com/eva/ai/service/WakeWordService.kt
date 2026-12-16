@@ -33,6 +33,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
@@ -120,14 +122,19 @@ class WakeWordService : Service() {
     }
 
     /** Yield the microphone the moment the app's voice screen wants it; resume once it is done. */
+    private fun shouldPauseMic(): Boolean = WakeBus.appUsingMic.value || EvaAccessibilityService.pausedFlow.value
+
     private fun watchAppMic() {
         micWatch?.cancel()
         micWatch = scope.launch {
-            WakeBus.appUsingMic.drop(1).collect { using ->
-                if (!running) return@collect
-                if (using) { main.removeCallbacksAndMessages(null); cleanup() }
-                else scheduleNext(600)
-            }
+            combine(WakeBus.appUsingMic, EvaAccessibilityService.pausedFlow) { using, payGuard -> using || payGuard }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { pause ->
+                    if (!running) return@collect
+                    if (pause) { main.removeCallbacksAndMessages(null); cleanup() }
+                    else scheduleNext(600)
+                }
         }
     }
 
@@ -173,7 +180,7 @@ class WakeWordService : Service() {
 
     private fun listenLoop() {
         if (!running) return
-        if (WakeBus.appUsingMic.value) {
+        if (shouldPauseMic()) {
             scheduleNext(1500); return
         }
 
@@ -204,7 +211,7 @@ class WakeWordService : Service() {
         if (!running) return
         startJob = scope.launch {
             val l = MicArbiter.acquire(MicArbiter.OWNER_WAKE)
-            if (!running || WakeBus.appUsingMic.value) { l.release(); scheduleNext(1_500); return@launch }
+            if (!running || shouldPauseMic()) { l.release(); scheduleNext(1_500); return@launch }
             lease = l
             updateNotification(usingVosk = true)
             voskEngine.start(
@@ -229,7 +236,7 @@ class WakeWordService : Service() {
         if (!running) return
         startJob = scope.launch {
             val l = MicArbiter.acquire(MicArbiter.OWNER_WAKE)
-            if (!running || WakeBus.appUsingMic.value) { l.release(); scheduleNext(1_500); return@launch }
+            if (!running || shouldPauseMic()) { l.release(); scheduleNext(1_500); return@launch }
             lease = l
             beginRecognition()
         }

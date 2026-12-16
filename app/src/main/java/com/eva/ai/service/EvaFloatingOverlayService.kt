@@ -121,7 +121,7 @@ class EvaFloatingOverlayService : Service() {
             }.collect { (st, appVisible) ->
                 label?.text = st.label
                 orb?.setState(st)
-                box?.visibility = if (appVisible) View.GONE else View.VISIBLE
+                box?.visibility = if (appVisible || st == OrbState.PayGuard) View.GONE else View.VISIBLE
             }
         }
     }

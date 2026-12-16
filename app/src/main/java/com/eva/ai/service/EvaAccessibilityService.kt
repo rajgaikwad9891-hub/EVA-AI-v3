@@ -119,9 +119,6 @@ class EvaAccessibilityService : AccessibilityService() {
         pausedState.value = reason != null
         if (reason != null) {
             clearOverlaysInternal()
-            if (was == null) {
-                Toast.makeText(this, "EVA paused: this looks like $reason.", Toast.LENGTH_SHORT).show()
-            }
         }
     }
 

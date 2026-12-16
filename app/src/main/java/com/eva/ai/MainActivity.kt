@@ -59,7 +59,7 @@ class MainActivity : ComponentActivity() {
                 vm.ready.first { it }
                 vm.settings.map { it.wakeWord }.distinctUntilChanged().collect { on ->
                     val hasMic = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                    if (on && hasMic) WakeWordService.start(this@MainActivity)
+                    if (on && hasMic) WakeWordService.start(this@MainActivity) else WakeWordService.stop(this@MainActivity)
                 }
             }
         }
