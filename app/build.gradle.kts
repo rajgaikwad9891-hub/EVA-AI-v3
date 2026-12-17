@@ -24,8 +24,8 @@ android {
         applicationId = "com.eva.ai"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "3.8.1"
+        versionCode = 6
+        versionName = "3.8.2"
         buildConfigField("String", "SEED_API_KEY", "\"${seedKey.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -104,6 +104,14 @@ dependencies {
     // Offline wake-word & speech engine (16 KB page-size aligned for Android 15/16)
     implementation("net.java.dev.jna:jna:5.18.1@aar")
     implementation("com.alphacephei:vosk-android:0.3.75@aar")
+
+    // On-device MediaPipe Tasks (Smart Memory, Hand Gestures, Offline Gemma) + CameraX
+    implementation("com.google.mediapipe:tasks-text:0.10.35")
+    implementation("com.google.mediapipe:tasks-vision:0.10.35")
+    implementation("com.google.mediapipe:tasks-genai:0.10.35")
+    implementation("androidx.camera:camera-core:1.4.2")
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

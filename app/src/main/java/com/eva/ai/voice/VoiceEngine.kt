@@ -159,6 +159,7 @@ class SttEngine(private val ctx: Context) {
     }
 
     private fun attempt(lang: String?, offline: Boolean): Flow<SttEvent> = callbackFlow {
+        VoiceSessionGuard.awaitReadyAndBegin()
         // Only one recognizer may own the microphone at a time (VoiceScreen vs WakeWordService).
         val lease = MicArbiter.acquire(MicArbiter.OWNER_VOICE)
         var rec: SpeechRecognizer? = null
@@ -170,11 +171,12 @@ class SttEngine(private val ctx: Context) {
             }
             rec = null
             lease.release()
+            VoiceSessionGuard.markEnded()
         }
         try {
             rec = SpeechRecognizer.createSpeechRecognizer(ctx)
             rec!!.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(p: Bundle?) {}
+                override fun onReadyForSpeech(p: Bundle?) { VoiceSessionGuard.markListening() }
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rms: Float) { trySend(SttEvent.Level(((rms + 2f) / 12f).coerceIn(0f, 1f))) }
                 override fun onBufferReceived(b: ByteArray?) {}

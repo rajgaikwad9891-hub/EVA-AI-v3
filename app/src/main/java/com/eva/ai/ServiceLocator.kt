@@ -12,6 +12,9 @@ import com.eva.ai.data.SettingsStore
 import com.eva.ai.net.GeminiClient
 import com.eva.ai.net.LiveData
 import com.eva.ai.net.LocalLlmClient
+import com.eva.ai.mediapipe.GestureControlEngine
+import com.eva.ai.mediapipe.OfflineGemmaManager
+import com.eva.ai.mediapipe.SmartMemoryEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -26,6 +29,9 @@ class ServiceLocator(val app: Context) {
     val gemini = GeminiClient()
     val localLlm = LocalLlmClient()
     val live = LiveData()
+    val smartMemory by lazy { SmartMemoryEngine(app) }
+    val gestures by lazy { GestureControlEngine(app) }
+    val offlineGemma by lazy { OfflineGemmaManager(app) }
 
     private val cm = app.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val _online = MutableStateFlow(isOnlineNow())

@@ -40,6 +40,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val ramInfo = com.eva.ai.device.DeviceRamGate.inspect(this)
+        if (ramInfo.tier == com.eva.ai.device.RamTier.UNSUPPORTED) {
+            setContent { EvaTheme { com.eva.ai.device.UnsupportedRamScreen(ramInfo) { finishAffinity() } } }
+            return
+        }
         if (intent?.getBooleanExtra(EXTRA_OPEN_VOICE, false) == true) openVoiceRequests.value++
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {

@@ -81,7 +81,7 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
                     val r = device.execute(EvaAction("open_app", JSONObject().put("type", "open_app").put("name", appName)))
                     trace.add("Step $step: open_app($appName) -> ${if (r.ok) "ok" else "failed: ${r.text}"}")
                     if (!r.ok) return ActionResult(r.text, ok = false)
-                    delay(550)
+                    delay(950)
                 }
                 "tap_number" -> {
                     val num = cmd.optInt("number", -1)
@@ -135,6 +135,17 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
                 "wait" -> {
                     trace.add("Step $step: wait")
                     delay(700)
+                }
+                "open_url" -> {
+                    val url = cmd.optString("url").trim()
+                    val r = device.execute(EvaAction("open_url", JSONObject().put("type", "open_url").put("url", url)))
+                    trace.add("Step $step: open_url($url) -> ${if (r.ok) "ok" else "failed: ${r.text}"}")
+                    if (!r.ok) return ActionResult(r.text, ok = false)
+                    delay(1_200)
+                }
+                "show_numbers" -> {
+                    val r = svc.showNumbers()
+                    return ActionResult(r.message, ok = r.ok)
                 }
                 else -> {
                     return ActionResult("Screen agent stopped on an unsupported step \"$op\".", ok = false)
@@ -219,7 +230,8 @@ Reply with ONLY ONE valid JSON object (no markdown, no explanation, no extra tex
 - {"op":"scroll","direction":"down"} or {"op":"scroll","direction":"up"}
 - {"op":"swipe","direction":"left|right|up|down"} (left=right-to-left, right=left-to-right, up=bottom-to-top, down=top-to-bottom)
 - {"op":"long_press_number","number":5} or {"op":"notifications"}
-- {"op":"back"} or {"op":"home"} or {"op":"wait"}
+- {"op":"back"} or {"op":"home"} or {"op":"wait"} or {"op":"show_numbers"}
+- {"op":"open_url","url":"https://..."}
 - {"op":"done","summary":"Short confirmation in the exact same language as USER GOAL"}
 - {"op":"fail","reason":"Short honest reason in the exact same language as USER GOAL"}
 

@@ -43,7 +43,7 @@ import java.time.ZoneId
 
 data class EvaAction(val type: String, val args: JSONObject) {
     /** Actions that touch other people, spend money/time or leave the app need explicit user confirmation. */
-    val needsConfirmation: Boolean get() = type in setOf("call", "sms", "share", "event", "alarm", "whatsapp_send")
+    val needsConfirmation: Boolean get() = type in setOf("call", "sms", "share", "event", "whatsapp_send")
 
     fun describe(): String = when (type) {
         "call" -> "Call ${args.optString("number")}"
@@ -104,14 +104,15 @@ class DeviceActions(private val ctx: Context) {
                 else ActionResult("No messaging app found.", ok = false)
             }
             "alarm" -> {
+                val h = g.optInt("hour").coerceIn(0, 23)
+                val m = g.optInt("minute").coerceIn(0, 59)
                 val base = Intent(AlarmClock.ACTION_SET_ALARM)
-                    .putExtra(AlarmClock.EXTRA_HOUR, g.optInt("hour"))
-                    .putExtra(AlarmClock.EXTRA_MINUTES, g.optInt("minute"))
-                    .putExtra(AlarmClock.EXTRA_MESSAGE, g.optString("label", "EVA alarm"))
-                val hhmm = "%02d:%02d".format(g.optInt("hour"), g.optInt("minute"))
-                // EXTRA_SKIP_UI = set it silently, without opening the Clock app.
-                if (launch(Intent(base).putExtra(AlarmClock.EXTRA_SKIP_UI, true))) ActionResult("Alarm set for $hhmm.")
-                else if (launch(base)) ActionResult("Opened your Clock app with the alarm for $hhmm ready — confirm it there.")
+                    .putExtra(AlarmClock.EXTRA_HOUR, h)
+                    .putExtra(AlarmClock.EXTRA_MINUTES, m)
+                    .putExtra(AlarmClock.EXTRA_MESSAGE, g.optString("label").ifBlank { "EVA alarm" })
+                val spokenTime = UniversalWebRouter.formatAlarmTime(h, m)
+                if (launch(Intent(base).putExtra(AlarmClock.EXTRA_SKIP_UI, true))) ActionResult("Alarm set for $spokenTime.")
+                else if (launch(base)) ActionResult("Opened your Clock app with the alarm for $spokenTime ready — confirm it there.")
                 else ActionResult("No clock app available to set the alarm.", ok = false)
             }
             "reminder" -> reminder(g.optString("text"), g.optString("at"))
@@ -237,16 +238,11 @@ class DeviceActions(private val ctx: Context) {
     }
 
     private fun openApp(name: String): ActionResult {
-        val pm = ctx.packageManager
-        val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = pm.queryIntentActivities(main, 0)
-        val q = name.trim().lowercase()
-        val hit = apps.firstOrNull { it.loadLabel(pm).toString().lowercase() == q }
-            ?: apps.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(q) }
+        val hit = InstalledAppIndex.resolve(ctx, name)
             ?: return ActionResult("I couldn't find an installed app named \"$name\".", ok = false)
-        val i = pm.getLaunchIntentForPackage(hit.activityInfo.packageName)
-            ?: return ActionResult("\"$name\" can't be launched.", ok = false)
-        return if (launch(i)) ActionResult("Opening ${hit.loadLabel(pm)}.") else ActionResult("Couldn't open $name.", ok = false)
+        val i = ctx.packageManager.getLaunchIntentForPackage(hit.packageName)
+            ?: return ActionResult("\"${hit.label}\" can't be launched.", ok = false)
+        return if (launch(i)) ActionResult("Opening ${hit.label}.") else ActionResult("Couldn't open ${hit.label}.", ok = false)
     }
 
     private fun openSettings(page: String): ActionResult {
@@ -301,9 +297,7 @@ class DeviceActions(private val ctx: Context) {
         val q = query.trim()
         if (q.isEmpty()) return ActionResult("What should I search for?", ok = false)
         if (engine.equals("youtube", ignoreCase = true)) return youtube(q)
-        val ok = launch(Intent(Intent.ACTION_WEB_SEARCH).putExtra(SearchManager.QUERY, q)) ||
-            launch(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=${Uri.encode(q)}")))
-        return if (ok) ActionResult("Searching Google for \"$q\".") else ActionResult("No browser found.", ok = false)
+        return UniversalWebRouter.searchInChrome(ctx, q)
     }
 
     private fun youtube(query: String): ActionResult {
@@ -323,11 +317,7 @@ class DeviceActions(private val ctx: Context) {
         return if (web) ActionResult("Searching YouTube for \"$q\".") else ActionResult("No YouTube app or browser found.", ok = false)
     }
 
-    private fun openUrl(raw: String): ActionResult {
-        val url = normalizeUrl(raw) ?: return ActionResult("That doesn't look like a web address I can safely open.", ok = false)
-        return if (launch(Intent(Intent.ACTION_VIEW, Uri.parse(url)))) ActionResult("Opened $url in your browser.")
-        else ActionResult("No browser found.", ok = false)
-    }
+    private fun openUrl(raw: String): ActionResult = UniversalWebRouter.openInChrome(ctx, raw)
 
     /** Only http/https links are opened; "javascript:", "intent:", "file:", "content:" etc. are refused. */
     internal fun normalizeUrl(raw: String): String? {
@@ -466,7 +456,10 @@ class DeviceActions(private val ctx: Context) {
         if (forOtherApp && !svc.leaveEva())
             return ActionResult("I couldn't get my own screen out of the way. Switch to the other app and try again.", ok = false)
         val r = when (a.type) {
-            "ui_scroll" -> svc.scroll(down = !a.args.optString("direction", "down").equals("up", ignoreCase = true))
+            "ui_scroll" -> svc.scroll(
+                down = !a.args.optString("direction", "down").equals("up", ignoreCase = true),
+                amount = a.args.optString("amount", "normal")
+            )
             "ui_swipe" -> when (val dir = a.args.optString("direction").lowercase().trim()) {
                 "left", "right", "up", "down" -> svc.swipe(dir)
                 else -> return ActionResult("Swipe which way: left, right, up, or down?", ok = false)

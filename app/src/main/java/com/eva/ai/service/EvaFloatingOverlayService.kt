@@ -74,6 +74,7 @@ class EvaFloatingOverlayService : Service() {
     private var orb: OrbView? = null
     private var label: TextView? = null
     private var lp: WindowManager.LayoutParams? = null
+    private var controller: OrbWindowController? = null
     private var started = false
 
     override fun onBind(i: Intent?): IBinder? = null
@@ -119,9 +120,8 @@ class EvaFloatingOverlayService : Service() {
                 }
                 st to visible
             }.collect { (st, appVisible) ->
-                label?.text = st.label
                 orb?.setState(st)
-                box?.visibility = if (appVisible || st == OrbState.PayGuard) View.GONE else View.VISIBLE
+                controller?.applyState(st, appVisible)
             }
         }
     }
@@ -145,7 +145,9 @@ class EvaFloatingOverlayService : Service() {
         val b = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            addView(o, LinearLayout.LayoutParams((78 * d).toInt(), (78 * d).toInt()))
+            alpha = OrbWindowController.IDLE_ALPHA
+            addView(o, LinearLayout.LayoutParams((OrbWindowController.IDLE_ORB_DP * d).toInt(), (OrbWindowController.IDLE_ORB_DP * d).toInt()))
+            tv.visibility = View.GONE
             addView(tv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = (-6 * d).toInt() })
             // Hidden from accessibility entirely: no events, no nodes. Pay Guard must never see or react to this window.
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -182,9 +184,7 @@ class EvaFloatingOverlayService : Service() {
                 MotionEvent.ACTION_UP -> {
                     if (!moved) { v.performClick(); openVoice() }
                     else {
-                        // Snap to the nearest side so the orb never covers the middle of an app.
-                        params.x = if (params.x + v.width / 2 < screenW / 2) 0 else (screenW - v.width).coerceAtLeast(0)
-                        wm?.updateViewLayout(b, params)
+                        params.x = controller?.onDragReleased(v.width) ?: params.x
                         prefs.edit().putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
                     }
                     true
@@ -196,6 +196,10 @@ class EvaFloatingOverlayService : Service() {
         val manager = getSystemService(WINDOW_SERVICE) as WindowManager
         manager.addView(b, params)
         wm = manager; box = b; orb = o; label = tv; lp = params
+        controller = OrbWindowController(d, screenW, manager, b, o, tv, params).also {
+            it.attachDodgeObserver(scope)
+            it.applyState(OrbState.Ready, WakeBus.appVisible.value)
+        }
     }
 
     private fun openVoice() {

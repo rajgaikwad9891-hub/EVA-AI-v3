@@ -358,13 +358,13 @@ class EvaAccessibilityService : AccessibilityService() {
         return true
     }
 
-    private suspend fun performClickAtTarget(target: NumberTarget): Boolean {
+    private suspend fun performClickAtTarget(target: NumberTarget): Boolean = OrbDodgeBus.withOrbDodge {
         val root = rootInActiveWindow
         if (root != null) {
             val match = findNodeMatchingBounds(root, target.bounds)
-            if (match != null && !match.isPassword && clickNodeOrAncestor(match)) return true
+            if (match != null && !match.isPassword && clickNodeOrAncestor(match)) return@withOrbDodge true
         }
-        return dispatchTapGesture(target.bounds.centerX().toFloat(), target.bounds.centerY().toFloat())
+        dispatchTapGesture(target.bounds.centerX().toFloat(), target.bounds.centerY().toFloat())
     }
 
     private fun findNodeMatchingBounds(root: AccessibilityNodeInfo, target: Rect): AccessibilityNodeInfo? {
@@ -398,19 +398,11 @@ class EvaAccessibilityService : AccessibilityService() {
         return accepted && withTimeoutOrNull(1_500L) { finished.await() } == true
     }
 
-    private fun extractNodeLabel(node: AccessibilityNodeInfo): String {
-        val direct = (node.text ?: node.contentDescription)?.toString()?.trim().orEmpty()
-        if (direct.isNotEmpty()) return direct
-        // Many icon/card containers hold their text in an immediate child.
-        val parts = ArrayList<String>(2)
-        for (i in 0 until node.childCount.coerceAtMost(4)) {
-            val c = node.getChild(i) ?: continue
-            if (c.isPassword) continue
-            val t = (c.text ?: c.contentDescription)?.toString()?.trim().orEmpty()
-            if (t.isNotEmpty()) parts.add(t)
-        }
-        return parts.joinToString(" ").trim()
-    }
+    private fun extractNodeLabel(node: AccessibilityNodeInfo): String =
+        ChromeCardMatcher.extractDeepLabel(
+            node = node,
+            isBrowser = ChromeCardMatcher.isBrowserPackage(rootInActiveWindow?.packageName?.toString())
+        )
 
     // ------------------------------------------------------------------ screen interaction (paused on sensitive screens)
 
@@ -418,24 +410,43 @@ class EvaAccessibilityService : AccessibilityService() {
      * Human-like vertical scroll: tries native scrollable container first, then falls back to a
      * real finger swipe (works in Reels, Shorts, WebViews, home screen, and custom views).
      */
-    suspend fun scroll(down: Boolean): A11yResult = withContext(Dispatchers.Main) {
+    suspend fun scroll(down: Boolean, amount: String = "normal"): A11yResult = withContext(Dispatchers.Main) {
         blockedNow()?.let { return@withContext it }
         clearOverlaysInternal()
         val root = rootInActiveWindow ?: return@withContext A11yResult(false, "I can't see the current screen.")
-        val target = findScrollable(root)
-        if (target != null) {
-            val actions = target.actionList
-            val vertical = AccessibilityAction.ACTION_SCROLL_DOWN in actions || AccessibilityAction.ACTION_SCROLL_UP in actions
-            val id = when {
-                vertical && down -> AccessibilityAction.ACTION_SCROLL_DOWN.id
-                vertical -> AccessibilityAction.ACTION_SCROLL_UP.id
-                down -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-                else -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        val isBrowser = ChromeCardMatcher.isBrowserPackage(root.packageName?.toString())
+        if (!isBrowser && amount == "normal") {
+            val target = findScrollable(root)
+            if (target != null) {
+                val actions = target.actionList
+                val vertical = AccessibilityAction.ACTION_SCROLL_DOWN in actions || AccessibilityAction.ACTION_SCROLL_UP in actions
+                val id = when {
+                    vertical && down -> AccessibilityAction.ACTION_SCROLL_DOWN.id
+                    vertical -> AccessibilityAction.ACTION_SCROLL_UP.id
+                    down -> AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                    else -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                }
+                if (target.performAction(id)) return@withContext A11yResult(true, if (down) "Scrolled down." else "Scrolled up.")
             }
-            if (target.performAction(id)) return@withContext A11yResult(true, if (down) "Scrolled down." else "Scrolled up.")
         }
-        // Fallback to natural human finger swipe (scroll down = finger moves up; scroll up = finger moves down).
-        swipe(if (down) "up" else "down")
+        val m = resources.displayMetrics
+        val stroke = ChromeCardMatcher.scrollStroke(m.widthPixels.toFloat(), m.heightPixels.toFloat(), down, amount)
+        var anyOk = false
+        OrbDodgeBus.withOrbDodge {
+            repeat(stroke.repeats) { idx ->
+                val path = Path().apply { moveTo(stroke.fromX, stroke.fromY); lineTo(stroke.toX, stroke.toY) }
+                val g = GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0L, stroke.durationMs)).build()
+                val done = CompletableDeferred<Boolean>()
+                val ok = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
+                    override fun onCompleted(gd: GestureDescription?) { done.complete(true) }
+                    override fun onCancelled(gd: GestureDescription?) { done.complete(false) }
+                }, null)
+                if (ok && withTimeoutOrNull(2_000L) { done.await() } == true) anyOk = true
+                if (idx + 1 < stroke.repeats) delay(140L)
+            }
+        }
+        if (anyOk) A11yResult(true, if (amount == "top") "Scrolled to the top." else if (down) "Scrolled down." else "Scrolled up.")
+        else A11yResult(false, "Android didn't run the scroll gesture.")
     }
 
     suspend fun swipe(left: Boolean): A11yResult = swipe(if (left) "left" else "right")
@@ -458,8 +469,8 @@ class EvaAccessibilityService : AccessibilityService() {
         val (fromX, fromY, toX, toY) = when (dir) {
             "left" -> listOf(w * 0.82f, h * 0.50f, w * 0.18f, h * 0.50f)
             "right" -> listOf(w * 0.18f, h * 0.50f, w * 0.82f, h * 0.50f)
-            "up" -> listOf(w * 0.50f, h * 0.76f, w * 0.50f, h * 0.24f)
-            "down" -> listOf(w * 0.50f, h * 0.24f, w * 0.50f, h * 0.76f)
+            "up" -> listOf(w * 0.50f, h * 0.75f, w * 0.50f, h * 0.30f)
+            "down" -> listOf(w * 0.50f, h * 0.30f, w * 0.50f, h * 0.75f)
             else -> return@withContext A11yResult(false, "Swipe which direction: left, right, up, or down?")
         }
         val path = Path().apply { moveTo(fromX, fromY); lineTo(toX, toY) }
@@ -524,21 +535,33 @@ class EvaAccessibilityService : AccessibilityService() {
         else A11yResult(false, "That text box didn't accept the text.")
     }
 
-    fun tap(label: String): A11yResult {
-        blockedNow()?.let { return it }
+    suspend fun tap(label: String): A11yResult = withContext(Dispatchers.Main) {
+        blockedNow()?.let { return@withContext it }
         val l = label.trim()
-        if (l.isEmpty()) return A11yResult(false, "Tell me what to tap.")
-        if (PAY_BUTTON.containsMatchIn(l.lowercase())) return A11yResult(false, "I won't tap payment or transfer buttons. Please do that yourself.")
-        val root = rootInActiveWindow ?: return A11yResult(false, "I can't see the current screen.")
-        // "press send" must hit the real Send button, never a message or label that merely contains "send".
+        if (l.isEmpty()) return@withContext A11yResult(false, "Tell me what to tap.")
+        if (PAY_BUTTON.containsMatchIn(l.lowercase())) return@withContext A11yResult(false, "I won't tap payment or transfer buttons. Please do that yourself.")
+        val root = rootInActiveWindow ?: return@withContext A11yResult(false, "I can't see the current screen.")
         if (l.equals("send", true)) {
+            OrbDodgeBus.requestDodge()
             val sent = clickSend(root, root.packageName?.toString().orEmpty()) ||
-                root.findAccessibilityNodeInfosByText(l).orEmpty()
-                    .any { it.text?.toString().equals(l, true) && clickNodeOrAncestor(it) }
-            return if (sent) A11yResult(true, "Pressed Send.") else A11yResult(false, "I couldn't find a Send button on this screen.")
+                root.findAccessibilityNodeInfosByText(l).orEmpty().any { it.text?.toString().equals(l, true) && clickNodeOrAncestor(it) }
+            return@withContext if (sent) A11yResult(true, "Pressed Send.") else A11yResult(false, "I couldn't find a Send button on this screen.")
         }
-        return if (clickByLabel(root, l)) A11yResult(true, "Tapped \"$l\".")
-        else A11yResult(false, "I couldn't find \"$l\" on this screen.")
+        if (OrbDodgeBus.withOrbDodge { clickByLabel(root, l) }) return@withContext A11yResult(true, "Tapped \"$l\".")
+
+        val targets = collectNumberTargets(root)
+        ChromeCardMatcher.findBestTarget(l, targets)?.let { best ->
+            if (best.target.isRisky) {
+                numberedTargets = targets
+                return@withContext tapNumber(best.target.index)
+            }
+            if (performClickAtTarget(best.target)) return@withContext A11yResult(true, "Tapped \"${best.target.label.take(40)}\".")
+        }
+        if (ChromeCardMatcher.hasUnlabeledCards(targets, root.packageName?.toString()) || targets.isNotEmpty()) {
+            pendingRiskyTarget = null; numberedTargets = targets; overlayController().showNumbers(targets)
+            return@withContext A11yResult(false, "I couldn't match \"$l\" directly, so I numbered ${targets.size} items on screen. Say \"tap\" and the number.")
+        }
+        A11yResult(false, "I couldn't find \"$l\" on this screen.")
     }
 
     /** Taps the first match among [labels]; used as a fallback for answering / declining calls. */

@@ -29,6 +29,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.eva.ai.data.MemoryEntity
 import com.eva.ai.data.Settings
+import com.eva.ai.evaApp
+import com.eva.ai.mediapipe.OfflineAiSettingsCard
 import com.eva.ai.service.EvaFloatingOverlayService
 import com.eva.ai.service.EvaNotificationListener
 import com.eva.ai.service.WakeWordService
@@ -87,6 +89,8 @@ fun SettingsScreen(
             Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row2(Icons.Rounded.Key, "API Configuration", "Gemini key, Groq backup, model & Local LLM", onApi)
                 Row2(Icons.Rounded.Psychology, "Personal Memory", "Long-term facts EVA remembers across chats", onMemory)
+                val loc = remember { ctx.evaApp().locator }
+                OfflineAiSettingsCard(loc.offlineGemma, loc.smartMemory, loc.gestures)
                 Row2(Icons.Rounded.RecordVoiceOver, "Speak replies aloud", "Text-to-speech in Voice & Chat (auto-detected language)") { Switch(s.speakReplies, onSpeak) }
 
                 // Scheduled Daily Morning Briefing (OpenJarvis-style Operative)

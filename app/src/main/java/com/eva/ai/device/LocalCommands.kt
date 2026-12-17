@@ -164,7 +164,7 @@ object LocalCommands {
     private val ytOpen = Regex("^(?:open\\s+youtube(?:\\s+app)?|youtube(?:\\s+(?:kholo|open))?)$", I)
     private val ytSuffix = Regex("^(?:search|find|play)\\s+(.+?)\\s+on\\s+youtube$", I)
     private val ytPrefix = Regex("^(?:search\\s+(?:on\\s+)?youtube\\s+(?:for\\s+)?|youtube\\s+search\\s+(?:for\\s+)?|open\\s+youtube\\s+(?:and\\s+)?(?:search\\s+(?:for\\s+)?)?|youtube\\s+)(.+)$", I)
-    private val googleSearch = Regex("^(?:search\\s+(?:on\\s+)?google\\s+(?:for\\s+)?|google\\s+search\\s+(?:for\\s+)?|google\\s+(?:par|pe|mein|me)\\s+|chrome\\s+(?:par|pe|mein|me)\\s+|web\\s+(?:search|browse)\\s+|browse\\s+|search\\s+for\\s+|search\\s+|google\\s+)(.+)$", I)
+    private val googleSearch = UniversalWebRouter.GOOGLE_SEARCH_REGEX
     private val googleSearchHi = Regex("^(.+?)\\s+(?:google\\s+(?:par|pe|mein|me)\\s+)?(?:search|browse)\\s+(?:karo|kar|karna|kar\\s+do|kardo)$", I)
     private val openBrowserCmd = Regex("^(?:open\\s+(?:browser|chrome|web\\s*browser)|(?:web\\s*)?brows(?:ing|er)\\s+(?:kholo|open|karo|start|chalu\\s*karo)|chrome\\s+kholo)$", I)
     private val trailingGoogle = Regex("\\s+(?:on\\s+google|google\\s+(?:par|pe|mein|me)|search\\s+karo|karo)$", I)
@@ -313,6 +313,7 @@ object LocalCommands {
         if (hiWhatsapp.matches(hi)) return act("open_app", "name" to "whatsapp")
         if (hiSettings.matches(hi)) return act("open_settings", "page" to "main")
         hiScroll.find(hi)?.let { return act("ui_scroll", "direction" to if (it.groupValues[1] == "नीचे") "down" else "up") }
+        NaturalScrollParser.parse(hi)?.let { return it }
         if (hiBack.matches(hi)) return act("ui_back")
         if (hiHome.matches(hi)) return act("ui_home")
         // Human 4-way swipe (left, right, up, down) + long press + notification shade.
@@ -366,6 +367,7 @@ object LocalCommands {
         if (ytOpen.matches(r)) return act("youtube")
         ytSuffix.find(r)?.let { return act("youtube", "query" to it.groupValues[1].trim()) }
         ytPrefix.find(r)?.let { return act("youtube", "query" to it.groupValues[1].trim()) }
+        UniversalWebRouter.parseWebsiteAction(r)?.let { return it }
         openWebsite.find(r)?.let { m ->
             val site = m.groupValues[1].trim().replace(Regex("\\s+dot\\s+", I), ".").replace(Regex("\\s*\\.\\s*"), ".")
             return act("open_url", "url" to site.let { if (it.contains('.') || it.contains("://")) it else "$it.com" })
@@ -404,6 +406,7 @@ object LocalCommands {
             return act("weather", "city" to city, "lang" to (if (isHi) "hi" else "en"))
         }
         // Phone control.
+        NaturalScrollParser.parse(clean)?.let { return it }
         scrollEn.find(clean)?.let { return act("ui_scroll", "direction" to it.groupValues[1]) }
         scrollHi.find(clean)?.let { return act("ui_scroll", "direction" to if (it.groupValues[1].startsWith("n")) "down" else "up") }
         if (backCmd.matches(clean)) return act("ui_back")
@@ -418,8 +421,16 @@ object LocalCommands {
             t.startsWith("open settings") || t.startsWith("settings kholo") -> act("open_settings", "page" to "main")
             t.startsWith("open wifi") -> act("open_settings", "page" to "wifi")
             t.startsWith("open bluetooth") -> act("open_settings", "page" to "bluetooth")
-            t.startsWith("open ") -> act("open_app", "name" to t.removePrefix("open ").trim())
-            t.endsWith(" kholo") || t.endsWith(" khol do") -> act("open_app", "name" to t.removeSuffix(" khol do").removeSuffix(" kholo").trim())
+            clean.startsWith("open ") || clean.endsWith(" kholo") || clean.endsWith(" khol do") ||
+                clean.endsWith(" खोलो") || clean.endsWith(" खोल दो") -> {
+                val cand = if (clean.startsWith("open ")) clean.removePrefix("open ").trim()
+                else clean.removeSuffix(" khol do").removeSuffix(" kholo").removeSuffix(" खोल दो").removeSuffix(" खोलो").trim()
+                when (val v = InstalledAppIndex.evaluateOpenCandidate(r, cand)) {
+                    is OpenAppVerdict.LaunchApp -> act("open_app", "name" to v.resolvedName)
+                    is OpenAppVerdict.RouteToScreenAgent -> act("ui_agent", "goal" to v.goal)
+                    OpenAppVerdict.PassToAi -> null
+                }
+            }
             t.startsWith("note ") || t.startsWith("note down ") || t.startsWith("add note ") ->
                 act("note", "title" to "Voice note", "body" to t.substringAfter("note").removePrefix(" down").removePrefix(" ").trim(), "todo" to false)
             t.startsWith("add todo ") || t.startsWith("todo ") ->
@@ -441,7 +452,7 @@ object LocalCommands {
     /** Instant on-device phone-control actions that should run at 0 ms even when online (no cloud LLM round-trip). */
     private val fastLocalTypes = setOf(
         "ui_numbers_show", "ui_numbers_hide", "ui_tap_number",
-        "ui_scroll", "ui_swipe", "ui_back", "ui_home", "ui_recents", "ui_read", "ui_tap",
+        "ui_scroll", "ui_swipe", "ui_back", "ui_home", "ui_recents", "ui_read", "ui_tap", "ui_agent",
         "ui_long_press_number", "ui_notifications", "ui_quick_settings",
         "open_app", "web_search", "open_url", "youtube",
         "answer_call", "reject_call", "silence_call"

@@ -16,9 +16,12 @@ import com.eva.ai.service.EvaAccessibilityService
 import com.eva.ai.service.EvaNotificationListener
 import com.eva.ai.service.OverlayBus
 import com.eva.ai.net.Turn
+import com.eva.ai.mediapipe.EvaGesture
 import com.eva.ai.voice.SttEngine
 import com.eva.ai.voice.SttEvent
+import com.eva.ai.voice.SttSessionState
 import com.eva.ai.voice.TtsEngine
+import com.eva.ai.voice.VoiceSessionGuard
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
@@ -103,6 +106,16 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
             EvaNotificationListener.posted.collect { n ->
                 val u = _ui.value
                 if (carMode && u.voice == VoiceState.Idle && !u.busy && u.pending == null) speak("New notification. $n", guessLang(n))
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) { InstalledAppIndex.warmUp(app) }
+        viewModelScope.launch {
+            loc.gestures.gestures.collect { g ->
+                when (g) {
+                    EvaGesture.STOP_OR_MUTE -> stopEverything()
+                    EvaGesture.CONFIRM -> confirmPending()
+                    EvaGesture.START_LISTENING -> if (_ui.value.voice == VoiceState.Idle && !_ui.value.busy) startListening()
+                }
             }
         }
     }
@@ -286,11 +299,13 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         val s = settings.value
         // Local LLM is used when the user turned it on, or when neither Gemini nor Groq key is saved.
         val useLocal = (key == null && groqKey == null) || s.localLlmEnabled
+        val useOfflineGemma = loc.offlineGemma.hasAnyReadyModel() &&
+            (loc.offlineGemma.offlinePreferred.value || !isOnline || (key == null && groqKey == null && !s.localLlmEnabled))
         // Offline / no-key path: local commands first (single or 2-step chain). Never pretend Gemini is available.
         if (!isOnline || (key == null && groqKey == null)) {
             val chain = LocalCommands.parseAll(text)
             if (chain != null) { runChain(sid, chain, spoken); return }
-            if (!useLocal) {
+            if (!useLocal && !useOfflineGemma) {
                 reply(sid, "You're offline, so I can't reach Gemini. Offline I can: show numbers, tap by number, scroll, go back, battery, network status, open apps/settings, notes, to-dos and simple reminders.", null, spoken)
                 return
             }
@@ -318,6 +333,15 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         var failure: String? = null
         try {
             when {
+                useOfflineGemma -> {
+                    val sys = systemPrompt(local = true, memories = relevantMemories)
+                    val conv = turns.takeLast(8).joinToString("\n") { "${if (it.role == "user") "User" else "EVA"}: ${it.text}" }
+                    loc.offlineGemma.generateStream("$sys\n\n$conv\nEVA:").collect { chunk ->
+                        sb.append(chunk)
+                        val shown = display(sb.toString())
+                        _ui.update { u -> u.copy(messages = u.messages.map { if (it.id == placeholder) it.copy(text = shown) else it }) }
+                    }
+                }
                 key != null && !s.localLlmEnabled -> {
                     try {
                         loc.gemini.stream(key, s.model, systemPrompt(memories = relevantMemories), turns, s.grounding).collect { c ->
@@ -357,6 +381,8 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
             failure = e.userMessage
         } catch (e: LocalLlmException) {
             failure = if (key == null && groqKey == null) e.userMessage + "\n\nTip: you can also add a Gemini or Groq API key in Settings → API Configuration." else e.userMessage
+        } catch (e: IllegalStateException) {
+            failure = e.message ?: "Offline AI model could not run right now."
         }
         _ui.update { u -> u.copy(messages = u.messages.filterNot { it.id == placeholder }) }
         if (failure != null) { reply(sid, failure, null, spoken, isError = true); return }
@@ -369,13 +395,16 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         val lang = Regex("\\[\\[LANG:([A-Za-z-]+)]]").find(full)?.groupValues?.get(1) ?: guessLang(display(full))
         var shown = display(full)
         if (grounded) shown += "\n\n🌐 Used live Google Search results."
-        val action = EvaAction.parse(full)
+        val action = EvaAction.parse(full) ?: UniversalWebRouter.recoverMissingWebAction(text, shown)
         if (action != null && !action.needsConfirmation && (action.type in LAUNCH_TYPES || action.type.startsWith("ui_"))) {
             // Run browser/app launches and on-screen taps immediately with zero TTS delay.
             addMessage(sid, "model", shown)
             _ui.update { it.copy(busy = false, lastReply = shown) }
-            runAction(sid, action, spoken)
-            finishTurn(spoken)
+            val alreadySpoke = runAction(sid, action, spoken)
+            if (!alreadySpoke) {
+                val reopen = VoiceSessionGuard.shouldReopenMicAfterAction(action.type, spoken, conversation, carMode, handsFree)
+                finishTurn(reopen)
+            }
         } else if (action != null && action.needsConfirmation) {
             _ui.update { it.copy(pending = PendingAction(action, action.describe())) }
             val ask = if (shown.isNotBlank()) "$shown Say allow or cancel." else "${action.describe()}. Say allow or cancel."
@@ -395,14 +424,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun recallMemories(query: String): List<String> {
         val all = dao.allMemoriesNow()
         if (all.isEmpty()) return emptyList()
-        val tokens = query.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length >= 3 }.toSet()
-        val scored = all.mapIndexed { idx, m ->
-            val hay = (m.content + " " + m.tags).lowercase()
-            val overlap = tokens.count { hay.contains(it) }
-            val recencyBonus = if (idx < 4) 1 else 0
-            (overlap * 3 + recencyBonus) to m.content
-        }.sortedByDescending { it.first }
-        return scored.take(6).map { it.second }
+        return loc.smartMemory.recall(query, all, limit = 6)
     }
 
     private suspend fun extractAndSaveMemories(raw: String) {
@@ -441,7 +463,12 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
             if (lang == null) lang = r.lang
             if (!r.ok) break   // never run step 2 after step 1 failed
         }
-        reply(sid, texts.joinToString(" "), lang, spoken)
+        val settleMs = actions.lastOrNull()?.let { VoiceSessionGuard.postNavigationDelayMs(it.type) } ?: 0L
+        if (settleMs > 0L) delay(settleMs)
+        val reopen = actions.lastOrNull()?.let {
+            VoiceSessionGuard.shouldReopenMicAfterAction(it.type, spoken, conversation, carMode, handsFree)
+        } ?: spoken
+        reply(sid, texts.joinToString(" "), lang, reopen)
     }
 
     /** Car mode: speak at most two short sentences, no markdown or links. */
@@ -474,10 +501,9 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** After TTS (or a silent reply) the mic re-opens in voice mode, car mode, or continuous hands-free mode. */
-    private fun finishTurn(spoken: Boolean = false) {
+    private fun finishTurn(reopenMic: Boolean = false) {
         _ui.update { it.copy(voice = VoiceState.Idle, busy = false) }
-        val keepListening = conversation || ((carMode || handsFree) && spoken)
-        if (keepListening) startListening()
+        if (reopenMic && (conversation || carMode || handsFree)) startListening()
     }
 
     // ---------- actions ----------
@@ -500,17 +526,22 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun runAction(sid: Long, a: EvaAction, spoken: Boolean) {
+    private suspend fun runAction(sid: Long, a: EvaAction, spoken: Boolean): Boolean {
         val r = device.execute(a)
         addMessage(sid, "model", (if (r.isLive) "📡 Live data\n" else "") + r.text, live = r.isLive)
+        val settleMs = VoiceSessionGuard.postNavigationDelayMs(a.type)
+        if (settleMs > 0L) delay(settleMs)
         // Phone control & Screen Agent may leave EVA behind another app, so results and failures have to be heard.
-        val mustHear = r.isLive || a.type == "ui_read" || a.type == "ui_agent" || (!r.ok && a.type.startsWith("ui_"))
+        val mustHear = r.isLive || a.type == "alarm" || a.type == "ui_read" || a.type == "ui_agent" || (!r.ok && a.type.startsWith("ui_"))
         if (spoken && mustHear && (settings.value.speakReplies || carMode || handsFree)) {
             // Close the mic first so EVA never takes its own voice (or text read off the screen) as a command.
             listenJob?.cancel()
             com.eva.ai.service.WakeBus.appUsingMic.value = false
-            speak(r.text, if (a.type == "ui_read" || a.type == "ui_agent") guessLang(r.text) else null)
+            val reopen = VoiceSessionGuard.shouldReopenMicAfterAction(a.type, spoken, conversation, carMode, handsFree)
+            speak(r.text, if (a.type == "ui_read" || a.type == "ui_agent") guessLang(r.text) else null, reopenMic = reopen)
+            return true
         }
+        return false
     }
 
     // ---------- voice ----------
@@ -528,6 +559,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startListening() {
         if (!stt.available) { _ui.update { it.copy(notice = "Speech recognition isn't available on this device.") }; return }
+        VoiceSessionGuard.clearStop()
         listenJob?.cancel()
         com.eva.ai.service.WakeBus.appUsingMic.value = true
         _ui.update { it.copy(voice = VoiceState.Listening, partial = "", notice = null) }
@@ -545,14 +577,18 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
                     is SttEvent.Error -> {
                         com.eva.ai.service.WakeBus.appUsingMic.value = false
                         _ui.update { it.copy(level = 0f, partial = "") }
-                        val maxRetries = when {
-                            handsFree -> 8
-                            carMode -> 6
-                            else -> 2
+                        val retryDelay = VoiceSessionGuard.nextRetryDelayMs(
+                            errorCode = ev.code, retryable = ev.retryable, quiet = ev.quiet,
+                            attemptIndex = retries, conversation = conversation, carMode = carMode, handsFree = handsFree
+                        )
+                        if (retryDelay != null) {
+                            retries++
+                            delay(retryDelay)
+                            if (VoiceSessionGuard.state != SttSessionState.STOPPING) startListening()
+                        } else {
+                            // Errors 6/7 (nothing was said) are quiet: go back to idle without an error notice.
+                            _ui.update { it.copy(voice = VoiceState.Idle, notice = if (ev.quiet) null else ev.message) }
                         }
-                        if (ev.retryable && (conversation || carMode || handsFree) && retries < maxRetries) { retries++; startListening() }
-                        // Errors 6/7 (nothing was said) are quiet: go back to idle without an error notice.
-                        else _ui.update { it.copy(voice = VoiceState.Idle, notice = if (ev.quiet) null else ev.message) }
                     }
                 }
             }
@@ -560,12 +596,14 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun stopListening() {
+        VoiceSessionGuard.requestStop()
         listenJob?.cancel()
         com.eva.ai.service.WakeBus.appUsingMic.value = false
         _ui.update { it.copy(voice = VoiceState.Idle, partial = "", level = 0f) }
     }
 
     private fun stopEverything() {
+        VoiceSessionGuard.requestStop()
         listenJob?.cancel(); sendJob?.cancel(); tts.stop()
         com.eva.ai.service.WakeBus.appUsingMic.value = false
         _ui.update { it.copy(voice = VoiceState.Idle, partial = "", level = 0f, busy = false) }
@@ -686,13 +724,14 @@ HONESTY: You cannot see real-time information unless it comes from an action or 
             if (a11yActive) append("\n\nSCREEN CONTROL STATUS: ACTIVE & ENABLED. You HAVE full Accessibility permission to click, tap, scroll, type, read the screen, and navigate apps via ui_tap, ui_numbers_show, ui_tap_number, ui_type, whatsapp_send, and ui_agent. NEVER say you do not have access to click on screen! Whenever the user asks to click/tap an option, find someone in an app, search inside an app, or do any on-screen task, ALWAYS emit the matching [[ACTION:{...}]] (prefer ui_tap for a visible button or ui_agent for multi-step app navigation).")
             if (local) append("\n\nREMINDER (most important): the very first line of your reply MUST be exactly [[LANG:xx-XX]] for the language the user wrote in, and the whole reply MUST be strictly in that same language and script. Never switch language. Do not print <think> tags or your reasoning.")
             if (carMode) append("\n\nCAR MODE IS ON: the user is driving. Reply in at most two short sentences (about 25 words), no lists, no markdown, no links, and never ask them to look at or touch the screen. Keep the exact-same-language rule and the [[LANG:xx-XX]] first line.")
+            append(UniversalWebRouter.GEMINI_URL_PROMPT_RULE)
         }
         return base + extra
     }
 
-    override fun onCleared() { OverlayBus.voice.value = VoiceState.Idle; tts.shutdown(); super.onCleared() }
+    override fun onCleared() { OverlayBus.voice.value = VoiceState.Idle; loc.gestures.stop(); tts.shutdown(); super.onCleared() }
 
     private companion object {
-        val LAUNCH_TYPES = setOf("open_app", "youtube", "web_search", "open_url", "open_settings", "web", "map", "navigate")
+        val LAUNCH_TYPES = setOf("open_app", "alarm", "youtube", "web_search", "open_url", "open_settings", "web", "map", "navigate")
     }
 }
