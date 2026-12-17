@@ -46,6 +46,20 @@ class OrbWindowController(
     private var dodging: Boolean = false
     private var dodgeRestoreJob: Job? = null
 
+    private val layoutListener = View.OnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+        val newW = right - left
+        val oldW = oldRight - oldLeft
+        if (newW > 0 && newW != oldW && currentState != OrbState.Ready) {
+            val orbPx = (ACTIVE_ORB_DP * density).toInt()
+            applyEdgeDock(orbPx, idle = false, measuredWidthPx = newW)
+            safeUpdateLayout()
+        }
+    }
+
+    init {
+        box.addOnLayoutChangeListener(layoutListener)
+    }
+
     fun applyState(state: OrbState, appVisible: Boolean) {
         currentState = state
         val idle = state == OrbState.Ready
@@ -68,6 +82,15 @@ class OrbWindowController(
 
         applyEdgeDock(sizePx, idle)
         safeUpdateLayout()
+        if (!idle) {
+            box.post {
+                if (currentState != OrbState.Ready && box.isAttachedToWindow) {
+                    val actualW = maxOf(sizePx, box.width.takeIf { it > 0 } ?: measureBoxWidth(sizePx))
+                    applyEdgeDock(sizePx, idle = false, measuredWidthPx = actualW)
+                    safeUpdateLayout()
+                }
+            }
+        }
     }
 
     fun onDragReleased(currentWidthPx: Int): Int {
@@ -113,13 +136,30 @@ class OrbWindowController(
         }
     }
 
-    private fun applyEdgeDock(orbSizePx: Int, idle: Boolean) {
-        val tuckPx = if (idle) (orbSizePx * IDLE_EDGE_TUCK_FRACTION).toInt() else 0
-        val effectiveW = box.width.takeIf { it > 0 } ?: orbSizePx
-        lp.x = if (dockedRight) {
-            (screenW - effectiveW + tuckPx)
+    fun detach() {
+        box.removeOnLayoutChangeListener(layoutListener)
+        dodgeRestoreJob?.cancel()
+        dodgeRestoreJob = null
+    }
+
+    private fun measureBoxWidth(orbSizePx: Int): Int {
+        val spec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        box.measure(spec, spec)
+        return maxOf(orbSizePx, box.measuredWidth)
+    }
+
+    private fun applyEdgeDock(
+        orbSizePx: Int,
+        idle: Boolean,
+        measuredWidthPx: Int = measureBoxWidth(orbSizePx)
+    ) {
+        if (idle) {
+            val tuckPx = (orbSizePx * IDLE_EDGE_TUCK_FRACTION).toInt()
+            lp.x = if (dockedRight) (screenW - measuredWidthPx + tuckPx) else -tuckPx
         } else {
-            -tuckPx
+            val marginPx = (ACTIVE_EDGE_MARGIN_DP * density).toInt()
+            val maxRight = (screenW - measuredWidthPx - marginPx).coerceAtLeast(0)
+            lp.x = if (dockedRight) maxRight else marginPx
         }
     }
 
@@ -136,5 +176,6 @@ class OrbWindowController(
         const val ACTIVE_ALPHA = 1.0f
         const val DODGE_ALPHA = 0.18f
         private const val IDLE_EDGE_TUCK_FRACTION = 0.24f
+        private const val ACTIVE_EDGE_MARGIN_DP = 4
     }
 }

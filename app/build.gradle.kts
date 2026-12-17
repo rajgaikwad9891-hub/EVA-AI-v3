@@ -24,8 +24,8 @@ android {
         applicationId = "com.eva.ai"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "3.8.2"
+        versionCode = 7
+        versionName = "3.8.3"
         buildConfigField("String", "SEED_API_KEY", "\"${seedKey.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")

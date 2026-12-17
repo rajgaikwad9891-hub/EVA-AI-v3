@@ -38,9 +38,16 @@ object LocalCommands {
 
     fun isSilenceCall(raw: String): Boolean = silenceCmd.matches(raw.trim().lowercase().trimEnd('।', '.', '!', '?', ' '))
 
-    // --- number-grid overlay ("show numbers" / "hide numbers" / "tap 5" / "paanch dabao" / "нажми 3") ---
+    // --- number-grid overlay ("show numbers" / "hide numbers" / "tap 5" / "3 number se kholo" / "paanch dabao" / "нажми 3") ---
+    private val wakePrefix = Regex("^(?:(?:hey|ok|okay)\\s+)?(?:eva|yuva|ईवा|इवा)[,\\s]+", I)
+    private val wakeSuffix = Regex("[,\\s]+(?:eva|yuva|ईवा|इवा|please)$", I)
+    private fun stripWakeWords(s: String): String =
+        s.replace(wakePrefix, "").replace(wakeSuffix, "").trim()
+
     private val showNumbersCmd = Regex(
-        "^(?:please\\s+)?(?:show\\s+(?:the\\s+)?numbers?|show\\s+grid|number\\s+grid|number\\s+overlay|numbers?\\s+dikha(?:o|\\s*do)|numbers?\\s+laga(?:o|\\s*do))$" +
+        "^(?:please\\s+)?(?:show\\s+(?:me\\s+)?(?:the\\s+)?numbers?(?:\\s+(?:first|again|now|please|on\\s+screen))?|" +
+            "show\\s+grid|number\\s+grid|number\\s+overlay|" +
+            "numbers?\\s+(?:show\\s+kar(?:o|\\s*do)|dikha(?:o|\\s*do)|laga(?:o|\\s*do)))$" +
             "|^(?:नंबर|नंबर्स|नम्बर)\\s+(?:दिखाओ|दिखा\\s*दो|दिखाइए|लगाओ|लगा\\s*दो)$" +
             "|^(?:покажи|показать)\\s+номера$|^номера$",
         I
@@ -58,6 +65,10 @@ object LocalCommands {
     )
     private val tapNumSuffix = Regex(
         "^(?:number\\s+|नंबर\\s+|номер\\s+)?(.+?)\\s+(?:dabao|daba\\s*do|tap\\s*karo|click\\s*karo|press\\s*karo|दबाओ|दबा\\s*दो|टैप\\s*करो|क्लिक\\s*करो)$",
+        I
+    )
+    private val tapNumWordSuffix = Regex(
+        "^(.+?)\\s+(?:number|no\\.?|नंबर|नम्बर)(?:\\s+(?:wala|wali|wale|ko|se\\s+kholo|kholo|khol\\s*do|open|tap|click|press|dabao|daba\\s*do|tap\\s*karo|click\\s*karo|press\\s*karo|खोलो|दबाओ))?$",
         I
     )
     private val bareNumberCmd = Regex("^(?:number|no\\.?|नंबर|номер)\\s+(.+)$", I)
@@ -93,9 +104,11 @@ object LocalCommands {
     }
 
     private fun parseTapNumber(clean: String): Int? {
-        tapNumPrefix.find(clean)?.let { parseSpokenNumber(it.groupValues[1])?.let { n -> return n } }
-        tapNumSuffix.find(clean)?.let { parseSpokenNumber(it.groupValues[1])?.let { n -> return n } }
-        bareNumberCmd.find(clean)?.let { parseSpokenNumber(it.groupValues[1])?.let { n -> return n } }
+        val c = stripWakeWords(clean)
+        tapNumPrefix.find(c)?.let { parseSpokenNumber(it.groupValues[1])?.let { n -> return n } }
+        tapNumSuffix.find(c)?.let { parseSpokenNumber(it.groupValues[1])?.let { n -> return n } }
+        tapNumWordSuffix.find(c)?.let { parseSpokenNumber(it.groupValues[1])?.let { n -> return n } }
+        bareNumberCmd.find(c)?.let { parseSpokenNumber(it.groupValues[1])?.let { n -> return n } }
         return null
     }
 
@@ -295,10 +308,11 @@ object LocalCommands {
         typeCmd.find(r)?.let { return act("ui_type", "text" to it.groupValues[1].trim()) }
         if (isSilenceCall(r)) return act("silence_call")
 
-        // Number-grid overlay commands (checked early so "tap 5" / "paanch dabao" beats generic tap).
-        if (showNumbersCmd.matches(clean)) return act("ui_numbers_show")
-        if (hideNumbersCmd.matches(clean)) return act("ui_numbers_hide")
-        parseTapNumber(clean)?.let { n -> return act("ui_tap_number", "number" to n) }
+        // Number-grid overlay commands (checked early so "tap 5" / "3 number se kholo" beats generic tap).
+        val numClean = stripWakeWords(clean)
+        if (showNumbersCmd.matches(numClean)) return act("ui_numbers_show")
+        if (hideNumbersCmd.matches(numClean)) return act("ui_numbers_hide")
+        parseTapNumber(numClean)?.let { n -> return act("ui_tap_number", "number" to n) }
 
         // Incoming call pickup / reject (checked first so "answer the call" never reaches the generic rules).
         if (callWord.containsMatchIn(t) || t.startsWith("hang up")) {

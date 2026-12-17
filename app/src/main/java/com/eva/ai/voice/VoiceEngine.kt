@@ -243,13 +243,17 @@ class TtsEngine(ctx: Context) {
     suspend fun speak(text: String, langTag: String?): String? {
         if (!ready.await()) return "Text-to-speech engine unavailable."
         var warn: String? = null
-        if (!langTag.isNullOrBlank()) {
-            val loc = Locale.forLanguageTag(langTag)
+        val effectiveTag = langTag?.takeIf { it.isNotBlank() }
+            ?: if (Regex("[\\u0900-\\u097F]").containsMatchIn(text)) "hi-IN" else null
+        if (effectiveTag != null) {
+            val loc = Locale.forLanguageTag(effectiveTag)
             val r = tts.setLanguage(loc)
             if (r == TextToSpeech.LANG_MISSING_DATA || r == TextToSpeech.LANG_NOT_SUPPORTED) {
                 warn = "No ${loc.displayLanguage} voice installed — install it in system Text-to-speech settings."
                 tts.language = Locale.getDefault()
             }
+        } else {
+            tts.language = Locale.getDefault()
         }
         val clean = text.replace(Regex("[*_#`>]+"), "").take(3500)
         suspendCancellableCoroutine { cont ->

@@ -34,8 +34,11 @@ import com.eva.ai.evaApp
 import com.eva.ai.vm.VoiceState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -44,9 +47,10 @@ import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.sin
 
-/** Voice state published by the ViewModel so this service (a separate component in the same process) can show it. */
+/** Voice state and in-place orb tap requests shared with AssistantViewModel in the same process. */
 object OverlayBus {
     val voice = MutableStateFlow(VoiceState.Idle)
+    val orbTapRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 }
 
 enum class OrbState(val label: String, val color: Int, val pulseMs: Long) {
@@ -164,16 +168,30 @@ class EvaFloatingOverlayService : Service() {
         }
 
         val slop = ViewConfiguration.get(this).scaledTouchSlop
+        val longPressMs = ViewConfiguration.getLongPressTimeout().toLong()
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var moved = false
+        var longPressed = false; var longPressJob: Job? = null
         b.setOnTouchListener { v, e ->
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downX = e.rawX; downY = e.rawY; startX = params.x; startY = params.y; moved = false
+                    downX = e.rawX; downY = e.rawY; startX = params.x; startY = params.y
+                    moved = false; longPressed = false
+                    longPressJob?.cancel()
+                    longPressJob = scope.launch {
+                        delay(longPressMs)
+                        if (!moved) {
+                            longPressed = true
+                            openVoice()
+                        }
+                    }
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = e.rawX - downX; val dy = e.rawY - downY
-                    if (!moved && hypot(dx, dy) > slop) moved = true
+                    if (!moved && hypot(dx, dy) > slop) {
+                        moved = true
+                        longPressJob?.cancel()
+                    }
                     if (moved) {
                         params.x = (startX + dx).toInt().coerceIn(0, (screenW - v.width).coerceAtLeast(0))
                         params.y = (startY + dy).toInt().coerceIn(0, (screenH - v.height).coerceAtLeast(0))
@@ -182,11 +200,18 @@ class EvaFloatingOverlayService : Service() {
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) { v.performClick(); openVoice() }
-                    else {
+                    longPressJob?.cancel()
+                    if (!moved && !longPressed) {
+                        v.performClick()
+                        triggerOrbTap()
+                    } else if (moved) {
                         params.x = controller?.onDragReleased(v.width) ?: params.x
                         prefs.edit().putInt(KEY_X, params.x).putInt(KEY_Y, params.y).apply()
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    longPressJob?.cancel()
                     true
                 }
                 else -> false
@@ -202,6 +227,14 @@ class EvaFloatingOverlayService : Service() {
         }
     }
 
+    private fun triggerOrbTap() {
+        if (OverlayBus.orbTapRequests.subscriptionCount.value > 0) {
+            OverlayBus.orbTapRequests.tryEmit(Unit)
+        } else {
+            openVoice()
+        }
+    }
+
     private fun openVoice() {
         // Allowed from here because the app holds "Display over other apps" and this orb is visible.
         val i = Intent(this, MainActivity::class.java)
@@ -211,6 +244,8 @@ class EvaFloatingOverlayService : Service() {
     }
 
     override fun onDestroy() {
+        controller?.detach()
+        controller = null
         scope.cancel()
         box?.let { try { wm?.removeView(it) } catch (e: Exception) { } }
         box = null; orb = null; label = null; wm = null

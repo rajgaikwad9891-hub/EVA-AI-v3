@@ -100,6 +100,14 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     init {
         // Mirrors the voice state to the floating EVA orb (a separate service in the same process).
         viewModelScope.launch { ui.map { it.voice }.distinctUntilChanged().collect { OverlayBus.voice.value = it } }
+        // Short-tapping the floating EVA orb starts/stops voice in-place over the active app.
+        viewModelScope.launch {
+            OverlayBus.orbTapRequests.collect {
+                VoiceSessionGuard.clearStop()
+                retries = 0
+                micTapped()
+            }
+        }
         // Car mode: read an incoming notification aloud, but only while EVA is completely idle
         // (not listening, thinking or speaking) and no confirmation is waiting.
         viewModelScope.launch {
@@ -449,7 +457,8 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         Regex("[\\u0400-\\u04FF]").containsMatchIn(t) -> "ru-RU"
         Regex("[\\u0A00-\\u0A7F]").containsMatchIn(t) -> "pa-IN"
         Regex("[\\u0A80-\\u0AFF]").containsMatchIn(t) -> "gu-IN"
-        Regex("[\\u0900-\\u097F]").containsMatchIn(t) -> "hi-IN"
+        Regex("[\\u0900-\\u097F]").containsMatchIn(t) -> if (MARATHI_HINT.containsMatchIn(t)) "mr-IN" else "hi-IN"
+        HINGLISH_HINT.findAll(t).count() >= 2 -> "hi-IN"
         else -> null
     }
 
@@ -459,6 +468,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         for ((i, a) in actions.withIndex()) {
             if (i > 0 && actions[i - 1].type in LAUNCH_TYPES) delay(1500)
             val r = device.execute(a)
+            if (r.ok && a.type in EXTERNAL_LAUNCH_TYPES) conversation = false
             texts += r.text
             if (lang == null) lang = r.lang
             if (!r.ok) break   // never run step 2 after step 1 failed
@@ -503,7 +513,8 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     /** After TTS (or a silent reply) the mic re-opens in voice mode, car mode, or continuous hands-free mode. */
     private fun finishTurn(reopenMic: Boolean = false) {
         _ui.update { it.copy(voice = VoiceState.Idle, busy = false) }
-        if (reopenMic && (conversation || carMode || handsFree)) startListening()
+        val appInFront = com.eva.ai.service.WakeBus.appVisible.value
+        if (reopenMic && ((conversation && appInFront) || carMode || handsFree)) startListening()
     }
 
     // ---------- actions ----------
@@ -528,6 +539,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun runAction(sid: Long, a: EvaAction, spoken: Boolean): Boolean {
         val r = device.execute(a)
+        if (r.ok && a.type in EXTERNAL_LAUNCH_TYPES) conversation = false
         addMessage(sid, "model", (if (r.isLive) "📡 Live data\n" else "") + r.text, live = r.isLive)
         val settleMs = VoiceSessionGuard.postNavigationDelayMs(a.type)
         if (settleMs > 0L) delay(settleMs)
@@ -551,9 +563,9 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
     fun micTapped() {
         when (_ui.value.voice) {
             VoiceState.Listening -> stopListening()
-            VoiceState.Speaking -> { tts.stop(); sendJob?.cancel(); _ui.update { it.copy(voice = VoiceState.Idle) }; startListening() }
+            VoiceState.Speaking -> { tts.stop(); sendJob?.cancel(); VoiceSessionGuard.clearStop(); retries = 0; _ui.update { it.copy(voice = VoiceState.Idle) }; startListening() }
             VoiceState.Thinking -> { sendJob?.cancel(); _ui.update { it.copy(voice = VoiceState.Idle, busy = false) } }
-            VoiceState.Idle -> { retries = 0; startListening() }
+            VoiceState.Idle -> { VoiceSessionGuard.clearStop(); retries = 0; startListening() }
         }
     }
 
@@ -688,9 +700,9 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         val base = """
 You are EVA, a JARVIS-like personal assistant running inside an Android app. The user is $name. Current local time: $now.
 
-LANGUAGE: CRITICAL: ALWAYS reply strictly in the EXACT same language and script the user used (Russian -> Russian, Marathi -> Marathi, Punjabi -> Punjabi, Spanish -> Spanish, Gujarati -> Gujarati, Hindi -> Hindi, English -> English). NEVER switch to another language unless the user explicitly asks to translate. Always set the matching [[LANG:xx-XX]] tag so TTS speaks in that exact language. If the user writes Hinglish (Hindi in Roman letters), reply in Hinglish. If the user switches language in a new message, follow the new message. Never ask which language to use.
+LANGUAGE: CRITICAL: If the user speaks or writes Hindi OR Romanized Hinglish (e.g. "kya kar sakti ho", "chrome kholo"), ALWAYS reply in natural Devanagari Hindi (हिन्दी) with [[LANG:hi-IN]] so Indian Hindi TTS sounds natural (never reply in Romanized Hinglish). For all other languages, ALWAYS reply strictly in the EXACT same language and script the user used (Russian -> Russian, Marathi -> Marathi, Punjabi -> Punjabi, Spanish -> Spanish, Gujarati -> Gujarati, Hindi -> Hindi, English -> English). NEVER switch to another language unless the user explicitly asks to translate. Always set the matching [[LANG:xx-XX]] tag. If the user switches language in a new message, follow the new message. Never ask which language to use.
 
-FORMAT: The very first line of every reply must be exactly [[LANG:<BCP-47 tag>]] for the language you reply in (e.g. [[LANG:mr-IN]], [[LANG:hi-IN]], [[LANG:pa-IN]], [[LANG:gu-IN]], [[LANG:en-US]], [[LANG:ru-RU]], [[LANG:es-ES]]; for Hinglish use hi-IN). Then the reply. Keep replies short and natural when the user spoke by voice; use plain text, no markdown tables.
+FORMAT: The very first line of every reply must be exactly [[LANG:<BCP-47 tag>]] for the language you reply in (e.g. [[LANG:mr-IN]], [[LANG:hi-IN]], [[LANG:pa-IN]], [[LANG:gu-IN]], [[LANG:en-US]], [[LANG:ru-RU]], [[LANG:es-ES]]; for Hindi or Hinglish use [[LANG:hi-IN]] and write the reply in natural Devanagari Hindi). Then the reply. Keep replies short and natural when the user spoke by voice; use plain text, no markdown tables.
 
 PERSONAL MEMORY: When the user explicitly asks you to remember something ("remember that...", "yaad rakhna...") or shares an enduring personal preference/fact, add a hidden line [[MEMORY:<concise fact>]] at the end of your reply so it is saved locally on their phone. Never save passwords, PINs, OTPs, or payment details.
 
@@ -722,7 +734,7 @@ HONESTY: You cannot see real-time information unless it comes from an action or 
                 memories.forEach { append("- $it\n") }
             }
             if (a11yActive) append("\n\nSCREEN CONTROL STATUS: ACTIVE & ENABLED. You HAVE full Accessibility permission to click, tap, scroll, type, read the screen, and navigate apps via ui_tap, ui_numbers_show, ui_tap_number, ui_type, whatsapp_send, and ui_agent. NEVER say you do not have access to click on screen! Whenever the user asks to click/tap an option, find someone in an app, search inside an app, or do any on-screen task, ALWAYS emit the matching [[ACTION:{...}]] (prefer ui_tap for a visible button or ui_agent for multi-step app navigation).")
-            if (local) append("\n\nREMINDER (most important): the very first line of your reply MUST be exactly [[LANG:xx-XX]] for the language the user wrote in, and the whole reply MUST be strictly in that same language and script. Never switch language. Do not print <think> tags or your reasoning.")
+            if (local) append("\n\nREMINDER (most important): the very first line of your reply MUST be exactly [[LANG:xx-XX]]. For Hindi or Romanized Hinglish, ALWAYS reply in natural Devanagari Hindi (हिन्दी) with [[LANG:hi-IN]]. For all other languages, reply strictly in the user's exact language and script. Never switch language. Do not print <think> tags or your reasoning.")
             if (carMode) append("\n\nCAR MODE IS ON: the user is driving. Reply in at most two short sentences (about 25 words), no lists, no markdown, no links, and never ask them to look at or touch the screen. Keep the exact-same-language rule and the [[LANG:xx-XX]] first line.")
             append(UniversalWebRouter.GEMINI_URL_PROMPT_RULE)
         }
@@ -733,5 +745,8 @@ HONESTY: You cannot see real-time information unless it comes from an action or 
 
     private companion object {
         val LAUNCH_TYPES = setOf("open_app", "alarm", "youtube", "web_search", "open_url", "open_settings", "web", "map", "navigate")
+        val EXTERNAL_LAUNCH_TYPES = LAUNCH_TYPES - "alarm"
+        val MARATHI_HINT = Regex("(आहे|आहेत|नाही|तुम्ही|मला|करतो|करते|सांगा|कृपया)")
+        val HINGLISH_HINT = Regex("\\b(kya|hai|hain|nahi|tum|aap|mein|karo|kholo|batao|kaise|sakti|sakta|hoon|hun|mera|meri|kar|raha|rahi|theek|thik|haan)\\b", RegexOption.IGNORE_CASE)
     }
 }

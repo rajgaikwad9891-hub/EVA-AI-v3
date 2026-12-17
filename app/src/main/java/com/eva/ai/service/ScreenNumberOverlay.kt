@@ -12,6 +12,8 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -71,8 +73,20 @@ class ScreenNumberOverlay(private val ctx: Context) {
         try {
             wm.addView(v, params)
             gridView = v
-        } catch (_: Exception) {
-            gridView = null
+        } catch (e: Exception) {
+            Log.w("ScreenNumberOverlay", "TYPE_ACCESSIBILITY_OVERLAY failed for grid, trying fallback", e)
+            if (Settings.canDrawOverlays(ctx)) {
+                try {
+                    params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    wm.addView(v, params)
+                    gridView = v
+                } catch (e2: Exception) {
+                    Log.w("ScreenNumberOverlay", "TYPE_APPLICATION_OVERLAY fallback failed for grid", e2)
+                    gridView = null
+                }
+            } else {
+                gridView = null
+            }
         }
     }
 
@@ -165,8 +179,20 @@ class ScreenNumberOverlay(private val ctx: Context) {
         try {
             wm.addView(card, params)
             confirmView = card
-        } catch (_: Exception) {
-            confirmView = null
+        } catch (e: Exception) {
+            Log.w("ScreenNumberOverlay", "TYPE_ACCESSIBILITY_OVERLAY failed for confirm, trying fallback", e)
+            if (Settings.canDrawOverlays(ctx)) {
+                try {
+                    params.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    wm.addView(card, params)
+                    confirmView = card
+                } catch (e2: Exception) {
+                    Log.w("ScreenNumberOverlay", "TYPE_APPLICATION_OVERLAY fallback failed for confirm", e2)
+                    confirmView = null
+                }
+            } else {
+                confirmView = null
+            }
         }
     }
 

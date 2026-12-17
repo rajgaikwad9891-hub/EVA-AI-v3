@@ -56,6 +56,8 @@ class EvaAccessibilityService : AccessibilityService() {
     private var overlay: ScreenNumberOverlay? = null
     @Volatile private var numberedTargets: List<NumberTarget> = emptyList()
     @Volatile private var pendingRiskyTarget: NumberTarget? = null
+    @Volatile private var lastNumbersShownMs: Long = 0L
+    @Volatile private var numberedPackage: String = ""
 
     val isPaused: Boolean get() = pauseReason != null
     val hasPendingRisky: Boolean get() = pendingRiskyTarget != null
@@ -83,18 +85,25 @@ class EvaAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(e: AccessibilityEvent?) {
         e ?: return
         val isWindowChange = e.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        val now = SystemClock.elapsedRealtime()
         if (isWindowChange) {
             val newCls = e.className?.toString()
             val pkg = e.packageName?.toString().orEmpty()
             lastWindowClass = newCls
-            // Clear stale number badges / risky prompt when switching apps or screens (ignore EVA's own transitions).
-            if (pkg !in SELF_PACKAGES && (numberedTargets.isNotEmpty() || pendingRiskyTarget != null)) {
-                clearOverlaysInternal()
+            // Clear stale number badges / risky prompt ONLY when switching to a genuinely different app
+            // (ignore EVA itself, SystemUI, transient popups/toasts, and Chrome's immediate layout churn).
+            val hasOverlay = numberedTargets.isNotEmpty() || pendingRiskyTarget != null
+            if (hasOverlay && pkg.isNotEmpty() && pkg !in SELF_PACKAGES && pkg != SYSTEM_UI_PACKAGE) {
+                val sameApp = numberedPackage.isNotEmpty() && pkg == numberedPackage
+                val inGrace = sameApp && (now - lastNumbersShownMs) < NUMBERS_GRACE_MS
+                val isTransient = sameApp && (newCls.isNullOrBlank() || TRANSIENT_WINDOW_HINTS.any { newCls.contains(it, ignoreCase = true) })
+                if (!sameApp || (!inGrace && !isTransient)) {
+                    if (!sameApp) clearOverlaysInternal()
+                }
             }
         } else if (e.eventType != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
             return
         }
-        val now = SystemClock.elapsedRealtime()
         // Window changes are always checked; content churn is throttled.
         if (!isWindowChange && now - lastCheck < 500) return
         lastCheck = now
@@ -104,6 +113,8 @@ class EvaAccessibilityService : AccessibilityService() {
     private fun clearOverlaysInternal() {
         numberedTargets = emptyList()
         pendingRiskyTarget = null
+        lastNumbersShownMs = 0L
+        numberedPackage = ""
         overlay?.dismissAll()
     }
 
@@ -283,6 +294,8 @@ class EvaAccessibilityService : AccessibilityService() {
         }
         pendingRiskyTarget = null
         numberedTargets = sorted
+        numberedPackage = root.packageName?.toString().orEmpty()
+        lastNumbersShownMs = SystemClock.elapsedRealtime()
         overlayController().showNumbers(sorted)
         A11yResult(true, "Showing ${sorted.size} numbers. Say \"tap\" and a number.")
     }
@@ -558,7 +571,11 @@ class EvaAccessibilityService : AccessibilityService() {
             if (performClickAtTarget(best.target)) return@withContext A11yResult(true, "Tapped \"${best.target.label.take(40)}\".")
         }
         if (ChromeCardMatcher.hasUnlabeledCards(targets, root.packageName?.toString()) || targets.isNotEmpty()) {
-            pendingRiskyTarget = null; numberedTargets = targets; overlayController().showNumbers(targets)
+            pendingRiskyTarget = null
+            numberedTargets = targets
+            numberedPackage = root.packageName?.toString().orEmpty()
+            lastNumbersShownMs = SystemClock.elapsedRealtime()
+            overlayController().showNumbers(targets)
             return@withContext A11yResult(false, "I couldn't match \"$l\" directly, so I numbered ${targets.size} items on screen. Say \"tap\" and the number.")
         }
         A11yResult(false, "I couldn't find \"$l\" on this screen.")
@@ -711,6 +728,9 @@ class EvaAccessibilityService : AccessibilityService() {
         private const val WHATSAPP_TIMEOUT_MS = 20_000L
         private const val SWIPE_MS = 250L
         private const val TAP_MS = 60L
+        private const val NUMBERS_GRACE_MS = 1_500L
+        private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+        private val TRANSIENT_WINDOW_HINTS = listOf("Toast", "FrameLayout", "PopupWindow", "SystemUI", "Dialog", "LinearLayout")
 
         private val PAYMENT_PACKAGES = setOf(
             "com.google.android.apps.nbu.paisa.user", "com.phonepe.app", "net.one97.paytm", "in.org.npci.upiapp",
