@@ -33,7 +33,9 @@ data class Settings(
     val briefingEnabled: Boolean = false,
     val briefingHour: Int = 8,
     val briefingMinute: Int = 0,
-    val briefingCity: String = "Ahmedabad"
+    val briefingCity: String = "Ahmedabad",
+    val calibratedAtMs: Long = 0L,
+    val calibrationSummary: String = ""
 )
 
 class SettingsStore(private val ctx: Context) {
@@ -53,6 +55,8 @@ class SettingsStore(private val ctx: Context) {
         val BRIEF_HOUR = intPreferencesKey("briefing_hour")
         val BRIEF_MIN = intPreferencesKey("briefing_min")
         val BRIEF_CITY = stringPreferencesKey("briefing_city")
+        val CALIBRATED_AT = longPreferencesKey("calibrated_at_ms")
+        val CALIBRATION_SUMMARY = stringPreferencesKey("calibration_summary")
     }
 
     val flow: Flow<Settings> = ctx.evaDataStore.data.map { p ->
@@ -72,7 +76,9 @@ class SettingsStore(private val ctx: Context) {
             briefingEnabled = p[K.BRIEF_ON] ?: d.briefingEnabled,
             briefingHour = p[K.BRIEF_HOUR] ?: d.briefingHour,
             briefingMinute = p[K.BRIEF_MIN] ?: d.briefingMinute,
-            briefingCity = p[K.BRIEF_CITY] ?: d.briefingCity
+            briefingCity = p[K.BRIEF_CITY] ?: d.briefingCity,
+            calibratedAtMs = p[K.CALIBRATED_AT] ?: d.calibratedAtMs,
+            calibrationSummary = p[K.CALIBRATION_SUMMARY] ?: d.calibrationSummary
         )
     }
 
@@ -93,5 +99,9 @@ class SettingsStore(private val ctx: Context) {
         it[K.BRIEF_HOUR] = hour.coerceIn(0, 23)
         it[K.BRIEF_MIN] = minute.coerceIn(0, 59)
         it[K.BRIEF_CITY] = city.trim().ifEmpty { "Ahmedabad" }
+    }
+    suspend fun saveCalibration(atMs: Long, summary: String) = ctx.evaDataStore.edit {
+        it[K.CALIBRATED_AT] = atMs
+        it[K.CALIBRATION_SUMMARY] = summary
     }
 }

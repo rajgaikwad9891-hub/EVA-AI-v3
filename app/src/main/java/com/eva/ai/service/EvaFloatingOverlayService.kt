@@ -99,8 +99,26 @@ class EvaFloatingOverlayService : Service() {
             .setOngoing(true).setContentIntent(open)
             .addAction(0, "Hide", stop).build()
         try {
-            if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-            else startForeground(NOTIF_ID, n)
+            if (Build.VERSION.SDK_INT >= 34) {
+                val hasMic = ContextCompat.checkSelfPermission(
+                    this, android.Manifest.permission.RECORD_AUDIO
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                if (hasMic) {
+                    try {
+                        startForeground(
+                            NOTIF_ID,
+                            n,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                        )
+                    } catch (_: SecurityException) {
+                        startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                    }
+                } else {
+                    startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                }
+            } else {
+                startForeground(NOTIF_ID, n)
+            }
         } catch (e: Exception) { stopSelf(); return START_NOT_STICKY }
 
         if (!Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY }

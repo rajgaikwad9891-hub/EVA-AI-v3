@@ -738,12 +738,24 @@ For weather, currency and news ALWAYS use the action (never invent live data). O
 HONESTY: You cannot see real-time information unless it comes from an action or search result; say so when unsure. Do not claim to have performed device actions.
 """.trimIndent()
         val a11yActive = com.eva.ai.service.EvaAccessibilityService.instance != null
+        val activePkg = try {
+            com.eva.ai.service.EvaAccessibilityService.instance?.rootInActiveWindow?.packageName?.toString()
+                ?.takeIf { it.isNotBlank() && it != getApplication<Application>().packageName }
+        } catch (_: Exception) {
+            null
+        }
         val extra = buildString {
             if (memories.isNotEmpty()) {
                 append("\n\nSAVED PERSONAL MEMORIES ABOUT THE USER:\n")
                 memories.forEach { append("- $it\n") }
             }
-            if (a11yActive) append("\n\nSCREEN CONTROL STATUS: ACTIVE & ENABLED. You HAVE full Accessibility permission to click, tap, scroll, type, read the screen, and navigate apps via ui_tap, ui_numbers_show, ui_tap_number, ui_type, whatsapp_send, and ui_agent. NEVER say you do not have access to click on screen! Whenever the user asks to click/tap an option, find someone in an app, search inside an app, or do any on-screen task, ALWAYS emit the matching [[ACTION:{...}]] (prefer ui_tap for a visible button or ui_agent for multi-step app navigation).")
+            if (a11yActive) {
+                append("\n\nSCREEN CONTROL STATUS: ACTIVE & ENABLED. You HAVE full Accessibility permission to click, tap, scroll, type, read the screen, and navigate apps via ui_tap, ui_numbers_show, ui_tap_number, ui_type, whatsapp_send, and ui_agent. NEVER say you do not have access to click on screen! Whenever the user asks to click/tap an option, find someone in an app, search inside an app, or do any on-screen task, ALWAYS emit the matching [[ACTION:{...}]] (prefer ui_tap for a visible button or ui_agent for multi-step app navigation).")
+                if (activePkg != null) {
+                    append("\nCURRENT FOREGROUND APP PACKAGE: $activePkg")
+                }
+                append("\nON-SCREEN PRIORITY RULE: When the user is already viewing an app or website (like Chrome, BookMyShow, YouTube, Amazon, WhatsApp, etc.) and asks to open, click, play, or select an item/movie/video/card/button on that page (e.g. \"Avengers Doomsday kholo\", \"first video chalao\", \"book tickets\"), NEVER emit web_search or open_url to leave the page! ALWAYS use ui_tap (for a clearly visible button/title) or ui_agent (to locate and tap/scroll to it inside the current screen).")
+            }
             if (local) append("\n\nREMINDER (most important): the very first line of your reply MUST be exactly [[LANG:xx-XX]]. For Hindi or Romanized Hinglish, ALWAYS reply in natural Devanagari Hindi (हिन्दी) with [[LANG:hi-IN]]. For all other languages, reply strictly in the user's exact language and script. Never switch language. Do not print <think> tags or your reasoning.")
             if (carMode) append("\n\nCAR MODE IS ON: the user is driving. Reply in at most two short sentences (about 25 words), no lists, no markdown, no links, and never ask them to look at or touch the screen. Keep the exact-same-language rule and the [[LANG:xx-XX]] first line.")
             append(UniversalWebRouter.GEMINI_URL_PROMPT_RULE)

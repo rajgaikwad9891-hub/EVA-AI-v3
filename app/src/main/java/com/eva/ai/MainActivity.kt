@@ -162,11 +162,12 @@ private fun EvaRoot(vm: AssistantViewModel, openVoice: kotlinx.coroutines.flow.S
             composable("settings") {
                 SettingsScreen(
                     settings, { nav.popBackStack() }, { nav.navigate("api") }, { nav.navigate("language") }, { nav.navigate("history") },
-                    { nav.navigate("notes") }, { nav.navigate("reminders") }, { nav.navigate("memory") }, { nav.navigate("about") },
+                    { nav.navigate("notes") }, { nav.navigate("reminders") }, { nav.navigate("memory") }, { nav.navigate("calibration") }, { nav.navigate("about") },
                     { vm.setSpeak(it) }, { vm.setWake(it) }, { vm.setOverlay(it) },
                     { en, h, m, c -> vm.setBriefing(en, h, m, c) }, { vm.runBriefingNow() }
                 )
             }
+            composable("calibration") { com.eva.ai.calibration.CalibrationScreen(settings) { nav.popBackStack() } }
             composable("api") { ApiScreen(vm, settings) { nav.popBackStack() } }
             composable("memory") { MemoryScreen(memories, { vm.addMemory(it) }, { vm.deleteMemory(it) }, { vm.deleteAllMemories() }) { nav.popBackStack() } }
             composable("language") { LanguageScreen(settings.langHint, { vm.setLangHint(it) }, { nav.popBackStack() }) }

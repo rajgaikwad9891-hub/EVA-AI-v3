@@ -60,7 +60,7 @@ private fun Row2(icon: ImageVector, title: String, sub: String? = null, onClick:
 @Composable
 fun SettingsScreen(
     s: Settings, onBack: () -> Unit, onApi: () -> Unit, onLang: () -> Unit, onHistory: () -> Unit,
-    onNotes: () -> Unit, onReminders: () -> Unit, onMemory: () -> Unit, onAbout: () -> Unit,
+    onNotes: () -> Unit, onReminders: () -> Unit, onMemory: () -> Unit, onCalibration: () -> Unit, onAbout: () -> Unit,
     onSpeak: (Boolean) -> Unit, onWake: (Boolean) -> Unit, onOverlay: (Boolean) -> Unit,
     onBriefing: (Boolean, Int, Int, String) -> Unit, onRunBriefing: () -> Unit
 ) {
@@ -89,6 +89,12 @@ fun SettingsScreen(
             Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row2(Icons.Rounded.Key, "API Configuration", "Gemini key, Groq backup, model & Local LLM", onApi)
                 Row2(Icons.Rounded.Psychology, "Personal Memory", "Long-term facts EVA remembers across chats", onMemory)
+                Row2(
+                    Icons.Rounded.Tune,
+                    "5-Sense Phone Calibration",
+                    s.calibrationSummary.ifBlank { "Haath, Aankhen, Awaaz, Kaan & Roshni live check" },
+                    onCalibration
+                )
                 val loc = remember { ctx.evaApp().locator }
                 OfflineAiSettingsCard(loc.offlineGemma, loc.smartMemory, loc.gestures)
                 Row2(Icons.Rounded.RecordVoiceOver, "Speak replies aloud", "Text-to-speech in Voice & Chat (auto-detected language)") { Switch(s.speakReplies, onSpeak) }
