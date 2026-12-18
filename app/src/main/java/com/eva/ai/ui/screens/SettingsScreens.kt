@@ -306,7 +306,7 @@ fun ApiScreen(vm: AssistantViewModel, s: Settings, onBack: () -> Unit) {
                 OutlinedTextField(model, { model = it }, singleLine = true, modifier = Modifier.fillMaxWidth(), colors = evaFieldColors(), label = { Text("Gemini model name") })
                 var modelSaved by remember { mutableStateOf<String?>(null) }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-4-hydrogen").forEach { m ->
+                    listOf("gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-4-hydrogen", "gemini-4-neon").forEach { m ->
                         AssistChip({ model = m; modelSaved = null }, { Text(m, style = MaterialTheme.typography.labelMedium) })
                     }
                 }
@@ -346,7 +346,7 @@ fun ApiScreen(vm: AssistantViewModel, s: Settings, onBack: () -> Unit) {
                 }
                 gks.status?.let { Text(it, color = if (gks.ok == false) Color(0xFFFFB4C8) else EvaColors.TextDim, style = MaterialTheme.typography.bodySmall) }
                 Text(
-                    "Get a free key at console.groq.com. If all Gemini models return HTTP 503/429, EVA seamlessly switches to Groq (llama-3.3-70b-versatile) so you never see an error.",
+                    "Get a free key at console.groq.com. If all Gemini models return HTTP 503/429, EVA seamlessly switches to Groq (openai/gpt-oss-120b) so you never see an error.",
                     color = EvaColors.TextFaint, style = MaterialTheme.typography.bodySmall
                 )
 

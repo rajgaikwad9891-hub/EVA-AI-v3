@@ -105,6 +105,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
             OverlayBus.orbTapRequests.collect {
                 VoiceSessionGuard.clearStop()
                 retries = 0
+                if (_ui.value.voice == VoiceState.Idle) conversation = true
                 micTapped()
             }
         }
@@ -510,11 +511,11 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         finishTurn(reopenMic)
     }
 
-    /** After TTS (or a silent reply) the mic re-opens in voice mode, car mode, or continuous hands-free mode. */
+    /** After TTS (or a silent reply) the mic re-opens in voice mode, floating orb mode, car mode, or hands-free mode. */
     private fun finishTurn(reopenMic: Boolean = false) {
         _ui.update { it.copy(voice = VoiceState.Idle, busy = false) }
         val appInFront = com.eva.ai.service.WakeBus.appVisible.value
-        if (reopenMic && ((conversation && appInFront) || carMode || handsFree)) startListening()
+        if (reopenMic && ((conversation && (appInFront || settings.value.overlayEnabled)) || carMode || handsFree)) startListening()
     }
 
     // ---------- actions ----------
@@ -539,7 +540,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun runAction(sid: Long, a: EvaAction, spoken: Boolean): Boolean {
         val r = device.execute(a)
-        if (r.ok && a.type in EXTERNAL_LAUNCH_TYPES) conversation = false
+        if (r.ok && a.type in EXTERNAL_LAUNCH_TYPES && !settings.value.overlayEnabled) conversation = false
         addMessage(sid, "model", (if (r.isLive) "📡 Live data\n" else "") + r.text, live = r.isLive)
         val settleMs = VoiceSessionGuard.postNavigationDelayMs(a.type)
         if (settleMs > 0L) delay(settleMs)
@@ -550,7 +551,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
             listenJob?.cancel()
             com.eva.ai.service.WakeBus.appUsingMic.value = false
             val reopen = VoiceSessionGuard.shouldReopenMicAfterAction(a.type, spoken, conversation, carMode, handsFree)
-            speak(r.text, if (a.type == "ui_read" || a.type == "ui_agent") guessLang(r.text) else null, reopenMic = reopen)
+            speak(r.text, r.lang ?: if (a.type == "ui_read" || a.type == "ui_agent") guessLang(r.text) else null, reopenMic = reopen)
             return true
         }
         return false
@@ -598,7 +599,10 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
                             delay(retryDelay)
                             if (VoiceSessionGuard.state != SttSessionState.STOPPING) startListening()
                         } else {
-                            // Errors 6/7 (nothing was said) are quiet: go back to idle without an error notice.
+                            // Errors 6/7 (nothing was said) are quiet: go back to idle and pause background orb loop to save battery.
+                            if (ev.quiet && !com.eva.ai.service.WakeBus.appVisible.value && !handsFree && !carMode) {
+                                conversation = false
+                            }
                             _ui.update { it.copy(voice = VoiceState.Idle, notice = if (ev.quiet) null else ev.message) }
                         }
                     }

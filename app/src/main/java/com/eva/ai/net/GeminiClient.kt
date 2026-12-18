@@ -394,6 +394,7 @@ class GeminiClient(
             throw GeminiException("Groq backup API key is missing.", retryable = false)
         }
         val cleanModel = model.trim().ifEmpty { GeminiModelRegistry.DEFAULT_GROQ_MODEL }
+        val candidates = listOf(cleanModel) + GeminiModelRegistry.GROQ_FALLBACK_MODELS.filter { it != cleanModel }
 
         val messages = JSONArray()
         if (systemPrompt.isNotBlank()) {
@@ -422,53 +423,71 @@ class GeminiClient(
             }
         }
 
-        val bodyObj = JSONObject()
-            .put("model", cleanModel)
-            .put("stream", true)
-            .put("messages", messages)
+        var lastError: GeminiException? = null
+        for ((idx, candidateModel) in candidates.withIndex()) {
+            val bodyObj = JSONObject()
+                .put("model", candidateModel)
+                .put("stream", true)
+                .put("messages", messages)
 
-        val request = Request.Builder()
-            .url(GROQ_CHAT_URL)
-            .addHeader("Authorization", "Bearer $cleanKey")
-            .addHeader("Accept", "text/event-stream")
-            .addHeader("Content-Type", "application/json")
-            .post(bodyObj.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+            val request = Request.Builder()
+                .url(GROQ_CHAT_URL)
+                .addHeader("Authorization", "Bearer $cleanKey")
+                .addHeader("Accept", "text/event-stream")
+                .addHeader("Content-Type", "application/json")
+                .post(bodyObj.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
 
-        val call = httpClient.newCall(request)
-        try {
-            call.execute().use { response ->
-                if (!response.isSuccessful) {
-                    val errBody = response.body?.string().orEmpty()
-                    throw parseGroqError(response.code, errBody)
-                }
+            val call = httpClient.newCall(request)
+            var emittedAny = false
+            try {
+                var shouldTryNext = false
+                call.execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val code = response.code
+                        val errBody = response.body?.string().orEmpty()
+                        val err = parseGroqError(code, errBody)
+                        if (!emittedAny && idx < candidates.lastIndex && (code == 404 || code == 429 || code == 503)) {
+                            Log.w(TAG, "Groq stream model=$candidateModel returned HTTP $code; falling back to next model")
+                            lastError = err
+                            shouldTryNext = true
+                            return@use
+                        }
+                        throw err
+                    }
 
-                val body = response.body ?: throw GeminiException("Empty Groq SSE stream.", retryable = true)
-                val source = body.source()
-                while (!source.exhausted()) {
-                    currentCoroutineContext().ensureActive()
-                    val line = source.readUtf8Line() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val chunkStr = line.removePrefix("data:").trim()
-                    if (chunkStr.isEmpty() || chunkStr == "[DONE]") break
+                    val body = response.body ?: throw GeminiException("Empty Groq SSE stream.", retryable = true)
+                    val source = body.source()
+                    while (!source.exhausted()) {
+                        currentCoroutineContext().ensureActive()
+                        val line = source.readUtf8Line() ?: break
+                        if (!line.startsWith("data:")) continue
+                        val chunkStr = line.removePrefix("data:").trim()
+                        if (chunkStr.isEmpty() || chunkStr == "[DONE]") break
 
-                    val deltaText = extractGroqDeltaText(chunkStr)
-                    if (deltaText.isNotEmpty()) {
-                        emit(Chunk(text = deltaText, grounded = false))
+                        val deltaText = extractGroqDeltaText(chunkStr)
+                        if (deltaText.isNotEmpty()) {
+                            emittedAny = true
+                            emit(Chunk(text = deltaText, grounded = false))
+                        }
                     }
                 }
+                if (shouldTryNext) continue
+                return@flow
+            } catch (ce: CancellationException) {
+                call.cancel()
+                throw ce
+            } catch (ge: GeminiException) {
+                throw ge
+            } catch (ioe: IOException) {
+                throw GeminiException(
+                    userMessage = "Groq network error: ${ioe.message ?: "Connection failed."}",
+                    retryable = true
+                )
             }
-        } catch (ce: CancellationException) {
-            call.cancel()
-            throw ce
-        } catch (ge: GeminiException) {
-            throw ge
-        } catch (ioe: IOException) {
-            throw GeminiException(
-                userMessage = "Groq network error: ${ioe.message ?: "Connection failed."}",
-                retryable = true
-            )
         }
+
+        throw lastError ?: GeminiException("All Groq backup models failed.", retryable = true)
     }.flowOn(Dispatchers.IO)
 
     /**
@@ -483,59 +502,77 @@ class GeminiClient(
             throw GeminiException("Enter your Groq API key first.", retryable = false)
         }
         val cleanModel = model.trim().ifEmpty { GeminiModelRegistry.DEFAULT_GROQ_MODEL }
+        val candidates = listOf(cleanModel) + GeminiModelRegistry.GROQ_FALLBACK_MODELS.filter { it != cleanModel }
 
-        val bodyObj = JSONObject()
-            .put("model", cleanModel)
-            .put("stream", false)
-            .put("max_tokens", 16)
-            .put(
-                "messages",
-                JSONArray().put(
-                    JSONObject()
-                        .put("role", "user")
-                        .put("content", "Reply with OK.")
+        var lastError: GeminiException? = null
+        for ((idx, candidateModel) in candidates.withIndex()) {
+            val bodyObj = JSONObject()
+                .put("model", candidateModel)
+                .put("stream", false)
+                .put("max_tokens", 16)
+                .put(
+                    "messages",
+                    JSONArray().put(
+                        JSONObject()
+                            .put("role", "user")
+                            .put("content", "Reply with OK.")
+                    )
                 )
-            )
 
-        val request = Request.Builder()
-            .url(GROQ_CHAT_URL)
-            .addHeader("Authorization", "Bearer $cleanKey")
-            .addHeader("Content-Type", "application/json")
-            .post(bodyObj.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
+            val request = Request.Builder()
+                .url(GROQ_CHAT_URL)
+                .addHeader("Authorization", "Bearer $cleanKey")
+                .addHeader("Content-Type", "application/json")
+                .post(bodyObj.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
 
-        val call = httpClient.newCall(request)
-        try {
-            call.execute().use { response ->
-                val rawBody = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw parseGroqError(response.code, rawBody)
+            val call = httpClient.newCall(request)
+            try {
+                var shouldTryNext = false
+                var connectedReply: String? = null
+                call.execute().use { response ->
+                    val code = response.code
+                    val rawBody = response.body?.string().orEmpty()
+                    if (!response.isSuccessful) {
+                        val err = parseGroqError(code, rawBody)
+                        if (idx < candidates.lastIndex && (code == 404 || code == 429 || code == 503)) {
+                            Log.w(TAG, "Groq test model=$candidateModel returned HTTP $code; falling back to next model")
+                            lastError = err
+                            shouldTryNext = true
+                            return@use
+                        }
+                        throw err
+                    }
+                    val content = try {
+                        JSONObject(rawBody)
+                            .optJSONArray("choices")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("message")
+                            ?.optString("content", "OK")
+                            ?.trim()
+                            .orEmpty()
+                            .ifBlank { "OK" }
+                    } catch (_: Exception) {
+                        "OK"
+                    }
+                    connectedReply = "Connected Groq ($candidateModel): ${content.take(60)}"
                 }
-                val content = try {
-                    JSONObject(rawBody)
-                        .optJSONArray("choices")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("message")
-                        ?.optString("content", "OK")
-                        ?.trim()
-                        .orEmpty()
-                        .ifBlank { "OK" }
-                } catch (_: Exception) {
-                    "OK"
-                }
-                "Connected Groq ($cleanModel): ${content.take(60)}"
+                if (shouldTryNext) continue
+                return@withContext connectedReply ?: "Connected Groq ($candidateModel): OK"
+            } catch (ce: CancellationException) {
+                call.cancel()
+                throw ce
+            } catch (ge: GeminiException) {
+                throw ge
+            } catch (ioe: IOException) {
+                throw GeminiException(
+                    userMessage = "Network error while testing Groq: ${ioe.message ?: "Check internet connection."}",
+                    retryable = true
+                )
             }
-        } catch (ce: CancellationException) {
-            call.cancel()
-            throw ce
-        } catch (ge: GeminiException) {
-            throw ge
-        } catch (ioe: IOException) {
-            throw GeminiException(
-                userMessage = "Network error while testing Groq: ${ioe.message ?: "Check internet connection."}",
-                retryable = true
-            )
         }
+
+        throw lastError ?: GeminiException("All Groq backup models failed.", retryable = true)
     }
 
     private sealed class SingleAttemptResult {

@@ -48,6 +48,8 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
         svc.leaveEva()
 
         val trace = ArrayList<String>()
+        val actionCounts = HashMap<String, Int>()
+        val isHindiOrHinglish = HINDI_GOAL_HINT.containsMatchIn(cleanGoal)
         for (step in 1..MAX_STEPS) {
             if (svc.isPaused) {
                 return ActionResult("Stopped automatically: a payment, banking, or password screen appeared.", ok = false)
@@ -67,6 +69,19 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
                 ?: return ActionResult("Screen agent couldn't decide the next step safely. Please take over.", ok = false)
 
             val op = cmd.optString("op").lowercase().trim()
+            val actionArg = when (op) {
+                "open_app" -> cmd.optString("name").trim()
+                "tap_number", "long_press_number" -> cmd.optInt("number", -1).toString()
+                "type" -> cmd.optString("text").trim()
+                "tap_and_type" -> "${cmd.optInt("number", -1)}:${cmd.optString("text").trim()}"
+                "scroll", "swipe" -> cmd.optString("direction").trim().lowercase()
+                "open_url" -> cmd.optString("url").trim()
+                else -> ""
+            }
+            val sig = "$op($actionArg)"
+            val repeatCount = (actionCounts[sig] ?: 0) + 1
+            actionCounts[sig] = repeatCount
+
             when (op) {
                 "done" -> {
                     val summary = cmd.optString("summary").ifBlank { "Done." }
@@ -75,6 +90,15 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
                 "fail" -> {
                     val reason = cmd.optString("reason").ifBlank { "I couldn't complete that on screen." }
                     return ActionResult(reason, ok = false)
+                }
+                "ask_user" -> {
+                    val fallbackQ = if (isHindiOrHinglish) {
+                        "आगे बढ़ने के लिए कृपया अपना विकल्प बताएं।"
+                    } else {
+                        "Please tell me which option you prefer so I can continue."
+                    }
+                    val question = cmd.optString("question").trim().ifBlank { fallbackQ }
+                    return ActionResult(question, ok = true, lang = if (isHindiOrHinglish) "hi-IN" else "en-US")
                 }
                 "open_app" -> {
                     val appName = cmd.optString("name").trim()
@@ -92,6 +116,24 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
                         return ActionResult(r.message, ok = true)
                     }
                     if (!r.ok) delay(300) else delay(550)
+                }
+                "tap_and_type" -> {
+                    val num = cmd.optInt("number", -1)
+                    val txt = cmd.optString("text")
+                    val tapRes = svc.tapNumber(num)
+                    if (svc.hasPendingRisky) {
+                        trace.add("Step $step: tap_and_type($num, \"$txt\") -> ${tapRes.message}")
+                        return ActionResult(tapRes.message, ok = true)
+                    }
+                    if (!tapRes.ok) {
+                        trace.add("Step $step: tap_and_type($num, \"$txt\") -> tap failed: ${tapRes.message}")
+                        delay(300)
+                    } else {
+                        delay(250)
+                        val typeRes = svc.typeText(txt)
+                        trace.add("Step $step: tap_and_type($num, \"$txt\") -> ${typeRes.message}")
+                        delay(400)
+                    }
                 }
                 "type" -> {
                     val txt = cmd.optString("text")
@@ -151,9 +193,12 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
                     return ActionResult("Screen agent stopped on an unsupported step \"$op\".", ok = false)
                 }
             }
+
+            if (repeatCount >= 2) {
+                trace.add("STUCK GUARD: You repeated $sig $repeatCount times. Do NOT repeat it again — scroll down/up, go back, pick a different element, or emit ask_user.")
+            }
         }
 
-        val isHindiOrHinglish = HINDI_GOAL_HINT.containsMatchIn(cleanGoal)
         val summary = if (isHindiOrHinglish) {
             "मैंने $MAX_STEPS स्टेप्स पूरे कर लिए हैं। कृपया स्क्रीन देख लें और बताएं कि आगे क्या करना है।"
         } else {
@@ -173,12 +218,25 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
         val loc = ctx.evaApp().locator
         val turns = listOf(Turn("user", userPrompt))
         val sb = StringBuilder()
-        val flow = if (useGemini && apiKey != null) {
-            loc.gemini.stream(apiKey, geminiModel, PLANNER_SYSTEM_PROMPT, turns, grounding = false)
-        } else {
-            loc.localLlm.stream(localEndpoint, localModel, PLANNER_SYSTEM_PROMPT, turns)
+        if (useGemini && apiKey != null) {
+            try {
+                loc.gemini.stream(apiKey, geminiModel, PLANNER_SYSTEM_PROMPT, turns, grounding = false)
+                    .collect { chunk -> sb.append(chunk.text) }
+                return sb.toString()
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                val groqKey = loc.keys.loadGroq()
+                if (!groqKey.isNullOrBlank()) {
+                    sb.clear()
+                    loc.gemini.streamGroq(groqKey, PLANNER_SYSTEM_PROMPT, turns)
+                        .collect { chunk -> sb.append(chunk.text) }
+                    return sb.toString()
+                }
+                throw e
+            }
         }
-        flow.collect { chunk -> sb.append(chunk.text) }
+        loc.localLlm.stream(localEndpoint, localModel, PLANNER_SYSTEM_PROMPT, turns)
+            .collect { chunk -> sb.append(chunk.text) }
         return sb.toString()
     }
 
@@ -224,7 +282,7 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
     }
 
     companion object {
-        private const val MAX_STEPS = 6
+        private const val MAX_STEPS = 12
 
         private val HINDI_GOAL_HINT = Regex(
             "[\\u0900-\\u097F]|\\b(?:kholo|khol\\s+do|karo|kar\\s+do|mein|hai|hain|naya|andar|dikhao|dabao|chalu|jao|batao|abhi)\\b",
@@ -234,24 +292,28 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
         private val PLANNER_SYSTEM_PROMPT = """
 You are EVA's Android Screen Agent planner. You see the live list of numbered clickable elements on the user's phone screen and choose ONE next action to achieve the user's goal.
 
-Reply with ONLY ONE valid JSON object (no markdown, no explanation, no extra text):
-- {"op":"open_app","name":"YouTube"}
-- {"op":"tap_number","number":5}
-- {"op":"type","text":"search query"}
-- {"op":"scroll","direction":"down"} or {"op":"scroll","direction":"up"}
-- {"op":"swipe","direction":"left|right|up|down"} (left=right-to-left, right=left-to-right, up=bottom-to-top, down=top-to-bottom)
-- {"op":"long_press_number","number":5} or {"op":"notifications"}
-- {"op":"back"} or {"op":"home"} or {"op":"wait"} or {"op":"show_numbers"}
-- {"op":"open_url","url":"https://..."}
-- {"op":"done","summary":"Short confirmation in the exact same language as USER GOAL"}
-- {"op":"fail","reason":"Short honest reason in the exact same language as USER GOAL"}
+Reply with ONLY ONE valid JSON object (no markdown, no explanation, no extra text). Include an optional concise "thought" field (1 short sentence: what is on screen -> what is missing -> why this action is best) BEFORE "op":
+- {"thought":"...","op":"open_app","name":"YouTube"}
+- {"thought":"...","op":"tap_number","number":5}
+- {"thought":"...","op":"tap_and_type","number":5,"text":"search query"}
+- {"thought":"...","op":"type","text":"search query"}
+- {"thought":"...","op":"scroll","direction":"down"} or {"thought":"...","op":"scroll","direction":"up"}
+- {"thought":"...","op":"swipe","direction":"left|right|up|down"} (left=right-to-left, right=left-to-right, up=bottom-to-top, down=top-to-bottom)
+- {"thought":"...","op":"long_press_number","number":5} or {"thought":"...","op":"notifications"}
+- {"thought":"...","op":"back"} or {"thought":"...","op":"home"} or {"thought":"...","op":"wait"} or {"thought":"...","op":"show_numbers"}
+- {"thought":"...","op":"open_url","url":"https://..."}
+- {"thought":"...","op":"ask_user","question":"Short question in USER GOAL language when user preference is needed (2D/3D, theatre, time, seat, variant)"}
+- {"thought":"...","op":"done","summary":"Short confirmation in the exact same language as USER GOAL"}
+- {"thought":"...","op":"fail","reason":"Short honest reason in the exact same language as USER GOAL"}
 
 RULES:
 1. Never repeat the exact same failing step twice.
-2. When the goal is already achieved on screen, immediately return {"op":"done","summary":"..."}.
+2. When the goal is already achieved on screen, immediately return {"thought":"...","op":"done","summary":"..."}.
 3. Never attempt payments, UPI, banking, or entering passwords/PINs/OTPs.
-4. Keep "summary" and "reason" short (1 sentence) in the exact same language as USER GOAL.
-5. For opening ANY website, domain, or web portal (e.g. BookMyShow, IRCTC, Amazon, Flipkart, Wikipedia, etc.) inside Chrome or a new tab, IMMEDIATELY emit {"op":"open_url","url":"https://..."} as Step 1 (then {"op":"done",...} once open). NEVER waste steps manually typing a website name into Chrome's address bar.
+4. Keep "summary", "reason", and "question" short (1 sentence) in the exact same language as USER GOAL (use natural Devanagari Hindi for Hindi/Hinglish goals).
+5. For opening ANY website, domain, or web portal (e.g. BookMyShow, IRCTC, Amazon, Flipkart, Wikipedia, etc.) inside Chrome or a new tab, IMMEDIATELY emit {"thought":"...","op":"open_url","url":"https://..."} as Step 1 (then {"thought":"...","op":"done",...} once open). NEVER waste steps manually typing a website name into Chrome's address bar.
+6. Use "tap_and_type" when you need to focus a search/input box and enter text in one step.
+7. Scroll down/up if the target element is not visible yet; NEVER guess user preferences (such as 2D/3D format, theatre, showtime, seat, or product variant) — emit "ask_user" instead.
 """.trimIndent()
     }
 }

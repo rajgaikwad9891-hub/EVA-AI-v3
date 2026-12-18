@@ -73,11 +73,11 @@ object LocalCommands {
     )
     private val bareNumberCmd = Regex("^(?:number|no\\.?|नंबर|номер)\\s+(.+)$", I)
     private val politeTail = Regex(
-        "(?:[,\\s]+(?:na|please|plz|zara|jara|karo|kar\\s+do|ना|प्लीज|ज़रा|जरा))+$",
+        "(?:[,\\s]+(?:na|please|plz|zara|jara|karo|kar\\s+do|to|toh|yaar|bhai|ना|प्लीज|ज़रा|जरा|तो|यार))+$",
         I
     )
     private val newTabCmd = Regex(
-        "^(?:please\\s+)?(?:" +
+        "^(?:please\\s+)?(?:(?:ab\\s+)?(?:(?:google\\s+)?chrome\\s+(?:mein|me|meine|main)|google\\s+(?:mein|me|meine|main)|is\\s*mein|isme|is\\s+me|browser\\s+(?:mein|me)|इसमें|क्रोम\\s+में|गूगल\\s+क्रोम\\s+में)\\s+)?(?:" +
             "(?:(?:open|add)\\s+(?:a\\s+)?)?new\\s+tab|" +
             "(?:naya|new)\\s+tab(?:\\s+(?:kholo|khol\\s*do))?|" +
             "(?:नया|न्यू)\\s+टैब(?:\\s+(?:खोलो|खोल\\s*दो))?" +
@@ -133,7 +133,9 @@ object LocalCommands {
         I
     )
     private val confirmYesCmd = Regex(
-        "^(?:yes|yeah|yep|allow|confirm|ok|okay|do\\s+it|proceed|haan|ha|han|kar\\s+do|karo|theek\\s+hai|" +
+        "^(?:(?:yes|yeah|yep|ok|okay|haan|ha|han|हाँ|हां)\\s+)?(?:" +
+            "yes|yeah|yep|allow|confirm|ok|okay|do\\s+it|proceed|haan|ha|han|kar\\s+do|karo|theek\\s+hai|" +
+            "(?:book|click|open|tap|press|send|call|submit|pay|select|delete)\\s+(?:it|kar\\s*do|karo|कर\\s*दो|करो)|" +
             "हाँ|हां|कर\\s*दो|ठीक\\s*है|अनुमति|да|подтвердить|разрешить)$",
         I
     )

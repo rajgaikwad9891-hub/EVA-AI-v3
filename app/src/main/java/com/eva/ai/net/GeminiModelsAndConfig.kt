@@ -48,7 +48,12 @@ enum class CallerSource {
 object GeminiModelRegistry {
     const val PRIMARY_FREE_MODEL = "gemini-3.5-flash-lite"
     const val FALLBACK_FREE_MODEL = "gemini-4-hydrogen"
-    const val DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
+    const val DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+
+    val GROQ_FALLBACK_MODELS: List<String> = listOf(
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b"
+    )
 
     val FREE_TIER_SAFE_CHAIN: List<String> = listOf(
         PRIMARY_FREE_MODEL,
@@ -56,7 +61,6 @@ object GeminiModelRegistry {
     )
 
     val PAID_ONLY_MODELS: Set<String> = setOf(
-        "gemini-4-neon",
         "gemini-4-carbon",
         "gemini-4-argon"
     )
