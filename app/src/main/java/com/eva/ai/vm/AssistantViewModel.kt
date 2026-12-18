@@ -411,7 +411,9 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
             _ui.update { it.copy(busy = false, lastReply = shown) }
             val alreadySpoke = runAction(sid, action, spoken)
             if (!alreadySpoke) {
-                val reopen = VoiceSessionGuard.shouldReopenMicAfterAction(action.type, spoken, conversation, carMode, handsFree)
+                val reopen = VoiceSessionGuard.shouldReopenMicAfterAction(
+                    action.type, spoken, conversation, carMode, handsFree, overlayEnabled = settings.value.overlayEnabled
+                )
                 finishTurn(reopen)
             }
         } else if (action != null && action.needsConfirmation) {
@@ -469,7 +471,7 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         for ((i, a) in actions.withIndex()) {
             if (i > 0 && actions[i - 1].type in LAUNCH_TYPES) delay(1500)
             val r = device.execute(a)
-            if (r.ok && a.type in EXTERNAL_LAUNCH_TYPES) conversation = false
+            if (r.ok && a.type in EXTERNAL_LAUNCH_TYPES && !settings.value.overlayEnabled) conversation = false
             texts += r.text
             if (lang == null) lang = r.lang
             if (!r.ok) break   // never run step 2 after step 1 failed
@@ -477,7 +479,9 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
         val settleMs = actions.lastOrNull()?.let { VoiceSessionGuard.postNavigationDelayMs(it.type) } ?: 0L
         if (settleMs > 0L) delay(settleMs)
         val reopen = actions.lastOrNull()?.let {
-            VoiceSessionGuard.shouldReopenMicAfterAction(it.type, spoken, conversation, carMode, handsFree)
+            VoiceSessionGuard.shouldReopenMicAfterAction(
+                it.type, spoken, conversation, carMode, handsFree, overlayEnabled = settings.value.overlayEnabled
+            )
         } ?: spoken
         reply(sid, texts.joinToString(" "), lang, reopen)
     }
@@ -550,7 +554,9 @@ class AssistantViewModel(app: Application) : AndroidViewModel(app) {
             // Close the mic first so EVA never takes its own voice (or text read off the screen) as a command.
             listenJob?.cancel()
             com.eva.ai.service.WakeBus.appUsingMic.value = false
-            val reopen = VoiceSessionGuard.shouldReopenMicAfterAction(a.type, spoken, conversation, carMode, handsFree)
+            val reopen = VoiceSessionGuard.shouldReopenMicAfterAction(
+                a.type, spoken, conversation, carMode, handsFree, overlayEnabled = settings.value.overlayEnabled
+            )
             speak(r.text, r.lang ?: if (a.type == "ui_read" || a.type == "ui_agent") guessLang(r.text) else null, reopenMic = reopen)
             return true
         }

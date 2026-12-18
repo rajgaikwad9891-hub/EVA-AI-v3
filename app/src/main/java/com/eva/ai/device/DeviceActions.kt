@@ -298,9 +298,13 @@ class DeviceActions(private val ctx: Context) {
     }
     // ------------------------------------------------------------------ web search / URLs
 
-    private fun webSearch(query: String, engine: String): ActionResult {
+    private suspend fun webSearch(query: String, engine: String): ActionResult {
         val q = query.trim()
         if (q.isEmpty()) return ActionResult("What should I search for?", ok = false)
+        if (q.equals("chrome://newtab", ignoreCase = true)) {
+            return accessibility(EvaAction("ui_tap", JSONObject().put("text", "New tab")))
+        }
+        if (normalizeUrl(q) != null) return openUrl(q)
         if (engine.equals("youtube", ignoreCase = true)) return youtube(q)
         return UniversalWebRouter.searchInChrome(ctx, q)
     }

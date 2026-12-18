@@ -111,11 +111,12 @@ object VoiceSessionGuard {
         spoken: Boolean,
         conversation: Boolean,
         carMode: Boolean,
-        handsFree: Boolean
+        handsFree: Boolean,
+        overlayEnabled: Boolean = false
     ): Boolean {
         if (!spoken) return false
         if (carMode || handsFree) return true
-        if (actionType in LAUNCH_SETTLE_TYPES) return false
+        if (actionType in LAUNCH_SETTLE_TYPES && !overlayEnabled) return false
         return conversation
     }
 

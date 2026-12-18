@@ -106,6 +106,17 @@ object UniversalWebRouter {
             ")",
         I
     )
+    private val TRAILING_WEB_CONTEXT = Regex(
+        "\\s+(?:" +
+            "in\\s+(?:a\\s+)?(?:new|naya)\\s+tab|" +
+            "(?:new|naya|naye)\\s+tab\\s+(?:par|pe|mein|me|में)|" +
+            "in\\s+(?:google\\s+)?(?:chrome|browser)|" +
+            "(?:google\\s+)?(?:chrome|browser)\\s+(?:par|pe|mein|me|में)|" +
+            "(?:नए|नये|न्यू)\\s+टैब\\s+(?:में|पर)|" +
+            "(?:गूगल\\s+)?क्रोम\\s+(?:में|पर)" +
+            ")$",
+        I
+    )
     private val CHROME_OPEN_SITE = Regex(
         "^(?:(?:google\\s+)?chrome|browser)\\s+(?:par|pe|mein|me|पर|में)\\s+" +
             "(?:(?:ek\\s+|a\\s+)?(?:naya|new)(?:\\s+new)?\\s+tab\\s+(?:(?:khula|open)\\s+(?:hua\\s+)?(?:hai\\s+)?)?(?:par|pe|mein|me|में|ke\\s+andar|uske\\s+andar|iske\\s+andar)\\s+)?" +
@@ -156,7 +167,10 @@ object UniversalWebRouter {
         var cur = input
         var stripped = false
         while (true) {
-            val next = cur.replace(LEADING_WEB_CONTEXT, "").trim()
+            val next = cur
+                .replace(LEADING_WEB_CONTEXT, "")
+                .replace(TRAILING_WEB_CONTEXT, "")
+                .trim()
             if (next == cur) break
             cur = next
             stripped = true
