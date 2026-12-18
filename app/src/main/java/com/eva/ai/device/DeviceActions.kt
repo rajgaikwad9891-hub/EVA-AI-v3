@@ -239,7 +239,12 @@ class DeviceActions(private val ctx: Context) {
 
     private fun openApp(name: String): ActionResult {
         val hit = InstalledAppIndex.resolve(ctx, name)
-            ?: return ActionResult("I couldn't find an installed app named \"$name\".", ok = false)
+        if (hit == null) {
+            UniversalWebRouter.resolveKnownSiteUrl(name)?.let { url ->
+                return UniversalWebRouter.openInChrome(ctx, url)
+            }
+            return ActionResult("I couldn't find an installed app named \"$name\".", ok = false)
+        }
         val i = ctx.packageManager.getLaunchIntentForPackage(hit.packageName)
             ?: return ActionResult("\"${hit.label}\" can't be launched.", ok = false)
         return if (launch(i)) ActionResult("Opening ${hit.label}.") else ActionResult("Couldn't open ${hit.label}.", ok = false)

@@ -153,7 +153,13 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
             }
         }
 
-        return ActionResult("I completed $MAX_STEPS steps toward \"$cleanGoal\". Check the screen and tell me if you want me to continue.", ok = true)
+        val isHindiOrHinglish = HINDI_GOAL_HINT.containsMatchIn(cleanGoal)
+        val summary = if (isHindiOrHinglish) {
+            "मैंने $MAX_STEPS स्टेप्स पूरे कर लिए हैं। कृपया स्क्रीन देख लें और बताएं कि आगे क्या करना है।"
+        } else {
+            "I completed $MAX_STEPS steps. Check the screen and tell me if you want me to continue."
+        }
+        return ActionResult(summary, ok = true, lang = if (isHindiOrHinglish) "hi-IN" else "en-US")
     }
 
     private suspend fun askPlanner(
@@ -220,6 +226,11 @@ class ScreenAgent(private val ctx: Context, private val device: DeviceActions) {
     companion object {
         private const val MAX_STEPS = 6
 
+        private val HINDI_GOAL_HINT = Regex(
+            "[\\u0900-\\u097F]|\\b(?:kholo|khol\\s+do|karo|kar\\s+do|mein|hai|hain|naya|andar|dikhao|dabao|chalu|jao|batao|abhi)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
         private val PLANNER_SYSTEM_PROMPT = """
 You are EVA's Android Screen Agent planner. You see the live list of numbered clickable elements on the user's phone screen and choose ONE next action to achieve the user's goal.
 
@@ -240,6 +251,7 @@ RULES:
 2. When the goal is already achieved on screen, immediately return {"op":"done","summary":"..."}.
 3. Never attempt payments, UPI, banking, or entering passwords/PINs/OTPs.
 4. Keep "summary" and "reason" short (1 sentence) in the exact same language as USER GOAL.
+5. For opening ANY website, domain, or web portal (e.g. BookMyShow, IRCTC, Amazon, Flipkart, Wikipedia, etc.) inside Chrome or a new tab, IMMEDIATELY emit {"op":"open_url","url":"https://..."} as Step 1 (then {"op":"done",...} once open). NEVER waste steps manually typing a website name into Chrome's address bar.
 """.trimIndent()
     }
 }

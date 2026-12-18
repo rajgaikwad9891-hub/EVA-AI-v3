@@ -72,6 +72,18 @@ object LocalCommands {
         I
     )
     private val bareNumberCmd = Regex("^(?:number|no\\.?|नंबर|номер)\\s+(.+)$", I)
+    private val politeTail = Regex(
+        "(?:[,\\s]+(?:na|please|plz|zara|jara|karo|kar\\s+do|ना|प्लीज|ज़रा|जरा))+$",
+        I
+    )
+    private val newTabCmd = Regex(
+        "^(?:please\\s+)?(?:" +
+            "(?:(?:open|add)\\s+(?:a\\s+)?)?new\\s+tab|" +
+            "(?:naya|new)\\s+tab(?:\\s+(?:kholo|khol\\s*do))?|" +
+            "(?:नया|न्यू)\\s+टैब(?:\\s+(?:खोलो|खोल\\s*दो))?" +
+            ")$",
+        I
+    )
 
     private val numberWords = mapOf(
         // English
@@ -313,6 +325,8 @@ object LocalCommands {
         if (showNumbersCmd.matches(numClean)) return act("ui_numbers_show")
         if (hideNumbersCmd.matches(numClean)) return act("ui_numbers_hide")
         parseTapNumber(numClean)?.let { n -> return act("ui_tap_number", "number" to n) }
+        val tabClean = numClean.replace(politeTail, "").trim()
+        if (newTabCmd.matches(tabClean)) return act("ui_tap", "text" to "New tab")
 
         // Incoming call pickup / reject (checked first so "answer the call" never reaches the generic rules).
         if (callWord.containsMatchIn(t) || t.startsWith("hang up")) {

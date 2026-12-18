@@ -37,6 +37,7 @@ object UniversalWebRouter {
         "flipkart" to "https://www.flipkart.com",
         "imdb" to "https://www.imdb.com",
         "bookmyshow" to "https://in.bookmyshow.com",
+        "book my show" to "https://in.bookmyshow.com",
         "irctc" to "https://www.irctc.co.in",
         "github" to "https://github.com",
         "reddit" to "https://www.reddit.com",
@@ -83,8 +84,41 @@ object UniversalWebRouter {
         "^(.+?)\\s+(?:(?:ki|ka|ke)\\s+)?(?:website|web\\s*site|site|वेबसाइट)\\s+(?:kholo|khol\\s+do|open(?:\\s+karo)?|खोलो|खोल\\s+दो)$",
         I
     )
+    private val KNOWN_SITES_COMPACT: Map<String, String> by lazy {
+        KNOWN_SITES.entries.associate { (k, v) ->
+            k.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "") to v
+        }
+    }
+
+    private val LEADING_FILLER = Regex(
+        "^(?:(?:hey|ok|okay)\\s+)?(?:eva|yuva|ईवा|इवा|abhi|ab|please|plz|zara|jara|ek\\s+baar|kindly)[,\\s]+",
+        I
+    )
+    private val TRAILING_POLITE = Regex(
+        "(?:[,\\s]+(?:na|please|plz|zara|jara|eva|yuva|ईवा|इवा|ना))+$",
+        I
+    )
+    private val LEADING_WEB_CONTEXT = Regex(
+        "^(?:" +
+            "(?:google\\s+)?(?:chrome|browser)\\s+(?:par|pe|mein|me|पर|में)\\s+|" +
+            "(?:ek\\s+|a\\s+)?(?:naya|new)(?:\\s+new)?\\s+tab\\s+(?:(?:khula|open)\\s+(?:hua\\s+)?(?:hai\\s+)?)?(?:par|pe|mein|me|में|ke\\s+andar|uske\\s+andar|iske\\s+andar)\\s+|" +
+            "(?:uske|iske|tab\\s+ke)\\s+andar\\s+" +
+            ")",
+        I
+    )
     private val CHROME_OPEN_SITE = Regex(
-        "^(?:chrome|browser)\\s+(?:par|pe|mein|me|पर|में)\\s+(.+?)\\s+(?:kholo|khol\\s+do|open(?:\\s+karo)?|खोलो|खोल\\s+दो)$",
+        "^(?:(?:google\\s+)?chrome|browser)\\s+(?:par|pe|mein|me|पर|में)\\s+" +
+            "(?:(?:ek\\s+|a\\s+)?(?:naya|new)(?:\\s+new)?\\s+tab\\s+(?:(?:khula|open)\\s+(?:hua\\s+)?(?:hai\\s+)?)?(?:par|pe|mein|me|में|ke\\s+andar|uske\\s+andar|iske\\s+andar)\\s+)?" +
+            "(?:(?:uske|iske)\\s+andar\\s+)?" +
+            "(.+?)\\s+(?:kholo|khol\\s+do|open(?:\\s+karo)?|खोलो|खोल\\s+दो)$",
+        I
+    )
+    private val DIRECT_SITE_EN = Regex(
+        "^(?:open|go\\s+to|visit|launch)\\s+(?:the\\s+)?(.+)$",
+        I
+    )
+    private val DIRECT_SITE_HI = Regex(
+        "^(.+?)\\s+(?:kholo|khol\\s+do|open(?:\\s+karo)?|chalu\\s+karo|खोलो|खोल\\s+दो)$",
         I
     )
     private val WEB_INTENT_CUE = Regex(
@@ -96,35 +130,85 @@ object UniversalWebRouter {
         I
     )
 
+    fun resolveKnownSiteUrl(raw: String): String? {
+        val lower = raw.trim().lowercase(Locale.ROOT)
+            .replace(Regex("^(?:the\\s+)"), "")
+            .replace(Regex("\\s+(?:app|website|web\\s*site|site)$"), "")
+            .trim()
+        if (lower.isEmpty()) return null
+        KNOWN_SITES[lower]?.let { return it }
+        val compact = lower.replace(Regex("[^a-z0-9]"), "")
+        if (compact.length < 2) return null
+        return KNOWN_SITES_COMPACT[compact]
+    }
+
+    private fun stripFillers(input: String): String {
+        var cur = input.trim().trimEnd('.', '!', '?', '।', ' ')
+        while (true) {
+            val next = cur.replace(LEADING_FILLER, "").trim()
+            if (next == cur) break
+            cur = next
+        }
+        return cur.replace(TRAILING_POLITE, "").trim()
+    }
+
+    private fun stripWebContext(input: String): Pair<String, Boolean> {
+        var cur = input
+        var stripped = false
+        while (true) {
+            val next = cur.replace(LEADING_WEB_CONTEXT, "").trim()
+            if (next == cur) break
+            cur = next
+            stripped = true
+        }
+        return cur to stripped
+    }
+
     fun parseWebsiteAction(rawInput: String): EvaAction? {
-        val r = rawInput.trim().trimEnd('.', '!', '?', '।', ' ')
+        val r = stripFillers(rawInput)
         if (r.isEmpty()) return null
 
-        SPOKEN_DOT_DOMAIN.find(r)?.let { m ->
-            val domain = m.groupValues[1].trim().replace(Regex("\\s+dot\\s+", I), ".")
-            if (normalizeUrl(domain) != null) return openUrlAction(domain)
+        val (ctxBody, hadWebContext) = stripWebContext(r)
+        val candidates = if (hadWebContext && ctxBody.isNotEmpty()) listOf(r, ctxBody) else listOf(r)
+
+        for (c in candidates) {
+            SPOKEN_DOT_DOMAIN.find(c)?.let { m ->
+                val domain = m.groupValues[1].trim().replace(Regex("\\s+dot\\s+", I), ".")
+                if (normalizeUrl(domain) != null) return openUrlAction(domain)
+            }
+            EXPLICIT_DOMAIN_OPEN.find(c)?.let { m ->
+                val candidate = m.groupValues[1].trim()
+                if (normalizeUrl(candidate) != null) return openUrlAction(candidate)
+            }
         }
 
-        EXPLICIT_DOMAIN_OPEN.find(r)?.let { m ->
-            val candidate = m.groupValues[1].trim()
-            if (normalizeUrl(candidate) != null) return openUrlAction(candidate)
+        val extracted = CHROME_OPEN_SITE.find(r)?.groupValues?.get(1)
+            ?: WEBSITE_EN.find(ctxBody)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }
+            ?: WEBSITE_HI.find(ctxBody)?.groupValues?.get(1)
+
+        if (extracted != null) {
+            val cleaned = extracted.trim()
+                .replace(Regex("\\s+dot\\s+", I), ".")
+                .replace(Regex("\\s*\\.\\s*"), ".")
+                .trim()
+            if (cleaned.isNotEmpty()) {
+                if (cleaned.contains('.') || cleaned.contains("://")) {
+                    normalizeUrl(cleaned)?.let { return openUrlAction(it) }
+                }
+                resolveKnownSiteUrl(cleaned)?.let { return openUrlAction(it) }
+            }
         }
 
-        val extracted = WEBSITE_EN.find(r)?.let { it.groupValues[1].ifEmpty { it.groupValues[2] } }
-            ?: WEBSITE_HI.find(r)?.groupValues?.get(1)
-            ?: CHROME_OPEN_SITE.find(r)?.groupValues?.get(1)
+        // Direct known-site phrase ("BookMyShow kholo", "open Book My Show", "new tab mein BookMyShow kholo").
+        // Only bypass native app launch when the site is NOT an installed app (or when user explicitly asked for Chrome/new tab).
+        val directSite = DIRECT_SITE_EN.find(ctxBody)?.groupValues?.get(1)
+            ?: DIRECT_SITE_HI.find(ctxBody)?.groupValues?.get(1)
             ?: return null
-
-        val cleaned = extracted.trim()
-            .replace(Regex("\\s+dot\\s+", I), ".")
-            .replace(Regex("\\s*\\.\\s*"), ".")
-            .trim()
-        if (cleaned.isEmpty()) return null
-
-        if (cleaned.contains('.') || cleaned.contains("://")) {
-            normalizeUrl(cleaned)?.let { return openUrlAction(it) }
+        val siteClean = directSite.trim()
+        val knownUrl = resolveKnownSiteUrl(siteClean) ?: return null
+        if (hadWebContext || InstalledAppIndex.resolve(null, siteClean) == null) {
+            return openUrlAction(knownUrl)
         }
-        KNOWN_SITES[cleaned.lowercase(Locale.ROOT)]?.let { return openUrlAction(it) }
         return null
     }
 
